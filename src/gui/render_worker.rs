@@ -7,16 +7,16 @@ use crate::tree::scene_graph::TreeSceneGraph;
 use crate::tree::skia_renderer::{SkiaRenderOutput, SkiaTreeRenderer};
 
 pub struct RenderJob {
-    pub base: TreeSceneGraph,
-    pub decor: TreeSceneGraph,
+    pub base: Option<TreeSceneGraph>,
+    pub decor: Option<TreeSceneGraph>,
     pub ppp: f32,
     pub scale: f32,
     pub job_id: u64,
 }
 
 pub struct RenderResult {
-    pub base: SkiaRenderOutput,
-    pub decor: SkiaRenderOutput,
+    pub base: Option<SkiaRenderOutput>,
+    pub decor: Option<SkiaRenderOutput>,
     pub job_id: u64,
 }
 
@@ -48,19 +48,27 @@ impl RenderWorker {
                     Err(_) => break, // sender dropped, exit thread
                 };
 
-                let base = match renderer.render_scene_to_image(&job.base, job.ppp, job.scale) {
-                    Ok(out) => out,
-                    Err(e) => {
-                        log::error!("RenderWorker: base layer failed: {e}");
-                        break;
-                    }
+                let base = match job.base {
+                    Some(scene) => match renderer.render_scene_to_image(&scene, job.ppp, job.scale)
+                    {
+                        Ok(out) => Some(out),
+                        Err(e) => {
+                            log::error!("RenderWorker: base layer failed: {e}");
+                            break;
+                        }
+                    },
+                    None => None,
                 };
-                let decor = match renderer.render_scene_to_image(&job.decor, job.ppp, job.scale) {
-                    Ok(out) => out,
-                    Err(e) => {
-                        log::error!("RenderWorker: decor layer failed: {e}");
-                        break;
-                    }
+                let decor = match job.decor {
+                    Some(scene) => match renderer.render_scene_to_image(&scene, job.ppp, job.scale)
+                    {
+                        Ok(out) => Some(out),
+                        Err(e) => {
+                            log::error!("RenderWorker: decor layer failed: {e}");
+                            break;
+                        }
+                    },
+                    None => None,
                 };
 
                 if result_tx
@@ -149,8 +157,8 @@ mod tests {
 
     fn job(job_id: u64) -> RenderJob {
         RenderJob {
-            base: empty_scene(),
-            decor: empty_scene(),
+            base: Some(empty_scene()),
+            decor: Some(empty_scene()),
             ppp: 1.0,
             scale: 1.0,
             job_id,

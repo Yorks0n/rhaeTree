@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{self, Align2, Color32, Pos2, Rect};
 use font_kit::family_name::FamilyName;
 use font_kit::properties::Properties;
 use font_kit::source::SystemSource;
-use fontdue::layout::{CoordinateSystem, Layout, LayoutSettings, TextStyle};
+use fontdue::layout::{CoordinateSystem, GlyphRasterConfig, Layout, LayoutSettings, TextStyle};
 use fontdue::{Font, FontSettings};
 use tiny_skia::{
     Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
@@ -21,8 +21,18 @@ pub struct SkiaRenderOutput {
     pub tip_label_hits: Vec<TipLabelHit>,
 }
 
+const MAX_CACHED_GLYPHS: usize = 4096;
+
+struct CachedGlyph {
+    width: usize,
+    height: usize,
+    bitmap: Vec<u8>,
+}
+
 pub struct SkiaTreeRenderer {
     text_font: Option<Font>,
+    text_layout: Layout,
+    glyph_cache: HashMap<GlyphRasterConfig, CachedGlyph>,
 }
 
 impl Default for SkiaTreeRenderer {
@@ -37,7 +47,11 @@ impl SkiaTreeRenderer {
         if text_font.is_none() {
             log::warn!("SkiaTreeRenderer: failed to load system sans-serif font — text labels will not render");
         }
-        Self { text_font }
+        Self {
+            text_font,
+            text_layout: Layout::new(CoordinateSystem::PositiveYDown),
+            glyph_cache: HashMap::new(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -87,6 +101,16 @@ impl SkiaTreeRenderer {
         let width_px = ((scene.size.x * ppp).round().max(1.0)) as u32;
         let height_px = ((scene.size.y * ppp).round().max(1.0)) as u32;
 
+        if scene.primitives.is_empty() {
+            return Ok(SkiaRenderOutput {
+                image: egui::ColorImage::new(
+                    [width_px as usize, height_px as usize],
+                    vec![Color32::TRANSPARENT; (width_px as usize) * (height_px as usize)],
+                ),
+                tip_label_hits: scene.tip_label_hits.clone(),
+            });
+        }
+
         let mut pixmap = Pixmap::new(width_px, height_px)
             .ok_or_else(|| "Failed to create Skia pixmap".to_string())?;
 
@@ -96,16 +120,17 @@ impl SkiaTreeRenderer {
                 primitive,
                 ppp,
                 self.text_font.as_ref(),
+                &mut self.text_layout,
+                &mut self.glyph_cache,
                 width_px,
                 height_px,
             );
         }
 
-        let rgba = premultiplied_rgba_to_unmultiplied(pixmap.data());
         Ok(SkiaRenderOutput {
-            image: egui::ColorImage::from_rgba_unmultiplied(
+            image: egui::ColorImage::from_rgba_premultiplied(
                 [width_px as usize, height_px as usize],
-                &rgba,
+                pixmap.data(),
             ),
             tip_label_hits: scene.tip_label_hits.clone(),
         })
@@ -122,22 +147,29 @@ fn load_system_sans_font() -> Option<Font> {
     Font::from_bytes(font_data.as_ref().clone(), FontSettings::default()).ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_primitive(
     pixmap: &mut Pixmap,
     primitive: &ScenePrimitive,
     ppp: f32,
     text_font: Option<&Font>,
+    text_layout: &mut Layout,
+    glyph_cache: &mut HashMap<GlyphRasterConfig, CachedGlyph>,
     width_px: u32,
-    _height_px: u32,
+    height_px: u32,
 ) {
+    let max_x_px = width_px as f32;
+    let max_y_px = height_px as f32;
     match primitive {
         ScenePrimitive::FillRect { rect, color } => {
-            let Some(ts_rect) = tiny_skia::Rect::from_xywh(
-                rect.min.x * ppp,
-                rect.min.y * ppp,
-                (rect.width() * ppp).max(0.0),
-                (rect.height() * ppp).max(0.0),
-            ) else {
+            let rx = rect.min.x * ppp;
+            let ry = rect.min.y * ppp;
+            let rw = (rect.width() * ppp).max(0.0);
+            let rh = (rect.height() * ppp).max(0.0);
+            if rx + rw < 0.0 || ry + rh < 0.0 || rx > max_x_px || ry > max_y_px {
+                return;
+            }
+            let Some(ts_rect) = tiny_skia::Rect::from_xywh(rx, ry, rw, rh) else {
                 return;
             };
             let mut paint = Paint::default();
@@ -149,8 +181,14 @@ fn render_primitive(
             radius,
             color,
         } => {
+            let cx = center.x * ppp;
+            let cy = center.y * ppp;
+            let r = (radius * ppp).max(0.5);
+            if cx + r < 0.0 || cy + r < 0.0 || cx - r > max_x_px || cy - r > max_y_px {
+                return;
+            }
             let mut pb = PathBuilder::new();
-            pb.push_circle(center.x * ppp, center.y * ppp, (radius * ppp).max(0.5));
+            pb.push_circle(cx, cy, r);
             if let Some(path) = pb.finish() {
                 let mut paint = Paint::default();
                 paint.set_color(to_skia_color(*color));
@@ -223,15 +261,43 @@ fn render_primitive(
             }
         }
         ScenePrimitive::StrokeLine { from, to, style } => {
+            let x0 = from.x * ppp;
+            let y0 = from.y * ppp;
+            let x1 = to.x * ppp;
+            let y1 = to.y * ppp;
+            let pad = (style.width * ppp).max(1.0);
+            if x0.max(x1) + pad < 0.0
+                || y0.max(y1) + pad < 0.0
+                || x0.min(x1) - pad > max_x_px
+                || y0.min(y1) - pad > max_y_px
+            {
+                return;
+            }
             let mut pb = PathBuilder::new();
-            pb.move_to(from.x * ppp, from.y * ppp);
-            pb.line_to(to.x * ppp, to.y * ppp);
+            pb.move_to(x0, y0);
+            pb.line_to(x1, y1);
             if let Some(path) = pb.finish() {
                 stroke_path(pixmap, &path, style, ppp);
             }
         }
         ScenePrimitive::StrokePolyline { points, style } => {
             if points.len() < 2 {
+                return;
+            }
+            let pad = (style.width * ppp).max(1.0);
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for p in points {
+                let px = p.x * ppp;
+                let py = p.y * ppp;
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+            if max_x + pad < 0.0 || max_y + pad < 0.0 || min_x - pad > max_x_px || min_y - pad > max_y_px {
                 return;
             }
             let mut pb = PathBuilder::new();
@@ -287,7 +353,19 @@ fn render_primitive(
                 return;
             };
             render_text(
-                pixmap, font, text, *anchor, *angle, *align, *size, *color, ppp, width_px,
+                pixmap,
+                font,
+                text_layout,
+                glyph_cache,
+                text,
+                *anchor,
+                *angle,
+                *align,
+                *size,
+                *color,
+                ppp,
+                width_px,
+                height_px,
             );
         }
     }
@@ -349,10 +427,35 @@ fn annular_sector_points(
     points
 }
 
+#[inline]
+fn get_or_rasterize_glyph<'a>(
+    font: &Font,
+    cache: &'a mut HashMap<GlyphRasterConfig, CachedGlyph>,
+    key: GlyphRasterConfig,
+) -> &'a CachedGlyph {
+    if !cache.contains_key(&key) {
+        if cache.len() >= MAX_CACHED_GLYPHS {
+            cache.clear();
+        }
+        let (metrics, bitmap) = font.rasterize_config(key);
+        cache.insert(
+            key,
+            CachedGlyph {
+                width: metrics.width,
+                height: metrics.height,
+                bitmap,
+            },
+        );
+    }
+    cache.get(&key).expect("glyph just inserted")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_text(
     pixmap: &mut Pixmap,
     font: &Font,
+    layout: &mut Layout,
+    glyph_cache: &mut HashMap<GlyphRasterConfig, CachedGlyph>,
     text: &str,
     anchor: Pos2,
     angle: f32,
@@ -361,13 +464,26 @@ fn render_text(
     color: Color32,
     ppp: f32,
     width_px: u32,
+    height_px: u32,
 ) {
-    if text.is_empty() {
+    if text.is_empty() || color.a() == 0 {
         return;
     }
 
     let px = (size * ppp).max(6.0);
-    let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
+    let ax = anchor.x * ppp;
+    let ay = anchor.y * ppp;
+
+    // Conservative bounding-box rejection before shaping/rasterizing off-tile labels.
+    let max_extent = (text.chars().count() as f32 + 2.0) * px;
+    if ax + max_extent < 0.0
+        || ay + max_extent < 0.0
+        || ax - max_extent > width_px as f32
+        || ay - max_extent > height_px as f32
+    {
+        return;
+    }
+
     layout.reset(&LayoutSettings::default());
     layout.append(&[font], &TextStyle::new(text, px, 0));
 
@@ -402,46 +518,131 @@ fn render_text(
         _ => (text_w * 0.5, text_h * 0.5),
     };
 
-    let ax = anchor.x * ppp;
-    let ay = anchor.y * ppp;
-    let cos_a = angle.cos();
-    let sin_a = angle.sin();
-
+    let width = width_px as usize;
+    let height = height_px as usize;
     let data = pixmap.data_mut();
 
-    for g in layout.glyphs() {
+    // Fast integer path for horizontal (unrotated) labels — the common case for
+    // rectangular, slanted, and cladogram layouts.
+    if angle.abs() < 1e-4 {
+        let origin_x = ax - anchor_local.0;
+        let origin_y = ay - anchor_local.1;
+        if origin_x + text_w < 0.0
+            || origin_y + text_h < 0.0
+            || origin_x >= width_px as f32
+            || origin_y >= height_px as f32
+        {
+            return;
+        }
+
+        let cr = color.r() as u32;
+        let cg = color.g() as u32;
+        let cb = color.b() as u32;
+        let ca = color.a() as u32;
+
+        for g in glyphs {
+            if g.width == 0 || g.height == 0 {
+                continue;
+            }
+            let cached = get_or_rasterize_glyph(font, glyph_cache, g.key);
+            if cached.width == 0 || cached.height == 0 {
+                continue;
+            }
+
+            let dst_x0 = (origin_x + (g.x - min_x)).round() as i32;
+            let dst_y0 = (origin_y + (g.y - min_y)).round() as i32;
+            let gw = cached.width as i32;
+            let gh = cached.height as i32;
+
+            let x_start = (-dst_x0).max(0);
+            let y_start = (-dst_y0).max(0);
+            let x_end = gw.min(width_px as i32 - dst_x0);
+            let y_end = gh.min(height_px as i32 - dst_y0);
+            if x_start >= x_end || y_start >= y_end {
+                continue;
+            }
+
+            let bitmap = &cached.bitmap;
+            let g_stride = cached.width;
+            for gy in y_start..y_end {
+                let src_row = (gy as usize) * g_stride;
+                let dst_row = ((dst_y0 + gy) as usize) * width;
+                for gx in x_start..x_end {
+                    let cov = bitmap[src_row + gx as usize] as u32;
+                    if cov == 0 {
+                        continue;
+                    }
+                    let src_a = if ca == 255 {
+                        cov
+                    } else {
+                        (cov * ca + 127) / 255
+                    };
+                    if src_a == 0 {
+                        continue;
+                    }
+
+                    let idx = (dst_row + (dst_x0 + gx) as usize) * 4;
+                    let dst_a = data[idx + 3] as u32;
+                    if dst_a == 0 {
+                        data[idx] = ((cr * src_a + 127) / 255) as u8;
+                        data[idx + 1] = ((cg * src_a + 127) / 255) as u8;
+                        data[idx + 2] = ((cb * src_a + 127) / 255) as u8;
+                        data[idx + 3] = src_a as u8;
+                    } else {
+                        let inv_a = 255 - src_a;
+                        let sr = (cr * src_a + 127) / 255;
+                        let sg = (cg * src_a + 127) / 255;
+                        let sb = (cb * src_a + 127) / 255;
+                        data[idx] = (sr + (data[idx] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        data[idx + 1] =
+                            (sg + (data[idx + 1] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        data[idx + 2] =
+                            (sb + (data[idx + 2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        data[idx + 3] = (src_a + (dst_a * inv_a + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let cos_a = angle.cos();
+    let sin_a = angle.sin();
+    let color_r = color.r() as f32 / 255.0;
+    let color_g = color.g() as f32 / 255.0;
+    let color_b = color.b() as f32 / 255.0;
+    let color_a = color.a() as f32 / 255.0;
+
+    for g in glyphs {
         if g.width == 0 || g.height == 0 {
             continue;
         }
 
-        let (metrics, bitmap) = font.rasterize_config(g.key);
-        if metrics.width == 0 || metrics.height == 0 {
+        let cached = get_or_rasterize_glyph(font, glyph_cache, g.key);
+        if cached.width == 0 || cached.height == 0 {
             continue;
         }
 
         let gx = g.x - min_x;
         let gy = g.y - min_y;
 
-        for y in 0..metrics.height {
-            for x in 0..metrics.width {
-                let cov = bitmap[y * metrics.width + x] as f32 / 255.0;
-                if cov <= 0.0 {
+        for y in 0..cached.height {
+            let row = y * cached.width;
+            let local_y = gy + y as f32 + 0.5;
+            let dy = local_y - anchor_local.1;
+            let row_world_x_base = ax - dy * sin_a;
+            let row_world_y_base = ay + dy * cos_a;
+            for x in 0..cached.width {
+                let cov_u8 = cached.bitmap[row + x];
+                if cov_u8 == 0 {
                     continue;
                 }
+                let src_a = color_a * (cov_u8 as f32 / 255.0);
 
                 // Sample at pixel center for better rotation stability.
-                let local_x = gx + x as f32 + 0.5;
-                let local_y = gy + y as f32 + 0.5;
-
-                let dx = local_x - anchor_local.0;
-                let dy = local_y - anchor_local.1;
-                let world_x = ax + dx * cos_a - dy * sin_a;
-                let world_y = ay + dx * sin_a + dy * cos_a;
-
-                let src_a = (color.a() as f32 / 255.0) * cov;
-                if src_a <= 0.0 {
-                    continue;
-                }
+                let dx = (gx + x as f32 + 0.5) - anchor_local.0;
+                let world_x = row_world_x_base + dx * cos_a;
+                let world_y = row_world_y_base + dx * sin_a;
 
                 // Bilinear splat to avoid pinholes on rotated glyph strokes.
                 let x0 = world_x.floor();
@@ -454,34 +655,46 @@ fn render_text(
 
                 blend_pixel_premultiplied(
                     data,
-                    width_px as usize,
+                    width,
+                    height,
                     x0i,
                     y0i,
-                    color,
+                    color_r,
+                    color_g,
+                    color_b,
                     src_a * (1.0 - fx) * (1.0 - fy),
                 );
                 blend_pixel_premultiplied(
                     data,
-                    width_px as usize,
+                    width,
+                    height,
                     x0i + 1,
                     y0i,
-                    color,
+                    color_r,
+                    color_g,
+                    color_b,
                     src_a * fx * (1.0 - fy),
                 );
                 blend_pixel_premultiplied(
                     data,
-                    width_px as usize,
+                    width,
+                    height,
                     x0i,
                     y0i + 1,
-                    color,
+                    color_r,
+                    color_g,
+                    color_b,
                     src_a * (1.0 - fx) * fy,
                 );
                 blend_pixel_premultiplied(
                     data,
-                    width_px as usize,
+                    width,
+                    height,
                     x0i + 1,
                     y0i + 1,
-                    color,
+                    color_r,
+                    color_g,
+                    color_b,
                     src_a * fx * fy,
                 );
             }
@@ -489,65 +702,42 @@ fn render_text(
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn blend_pixel_premultiplied(
     data: &mut [u8],
     width: usize,
+    height: usize,
     x: i32,
     y: i32,
-    color: Color32,
+    color_r: f32,
+    color_g: f32,
+    color_b: f32,
     src_a: f32,
 ) {
-    if src_a <= 0.0 {
-        return;
-    }
-    if x < 0 || y < 0 {
+    if src_a <= 0.0 || x < 0 || y < 0 {
         return;
     }
     let xu = x as usize;
     let yu = y as usize;
-    let height = data.len() / (width * 4);
     if xu >= width || yu >= height {
         return;
     }
     let idx = (yu * width + xu) * 4;
+    let inv_a = 1.0 - src_a;
 
     let dst_r = data[idx] as f32 / 255.0;
     let dst_g = data[idx + 1] as f32 / 255.0;
     let dst_b = data[idx + 2] as f32 / 255.0;
     let dst_a = data[idx + 3] as f32 / 255.0;
 
-    let src_r = (color.r() as f32 / 255.0) * src_a;
-    let src_g = (color.g() as f32 / 255.0) * src_a;
-    let src_b = (color.b() as f32 / 255.0) * src_a;
+    let out_r = color_r * src_a + dst_r * inv_a;
+    let out_g = color_g * src_a + dst_g * inv_a;
+    let out_b = color_b * src_a + dst_b * inv_a;
+    let out_a = src_a + dst_a * inv_a;
 
-    let out_a = src_a + dst_a * (1.0 - src_a);
-    let out_r = src_r + dst_r * (1.0 - src_a);
-    let out_g = src_g + dst_g * (1.0 - src_a);
-    let out_b = src_b + dst_b * (1.0 - src_a);
-
-    data[idx] = (out_r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    data[idx + 1] = (out_g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    data[idx + 2] = (out_b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    data[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
-}
-
-fn premultiplied_rgba_to_unmultiplied(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    for rgba in data.chunks_exact(4) {
-        let r = rgba[0] as u32;
-        let g = rgba[1] as u32;
-        let b = rgba[2] as u32;
-        let a = rgba[3] as u32;
-
-        if a == 0 {
-            out.extend_from_slice(&[0, 0, 0, 0]);
-            continue;
-        }
-
-        let ur = ((r * 255 + a / 2) / a).min(255) as u8;
-        let ug = ((g * 255 + a / 2) / a).min(255) as u8;
-        let ub = ((b * 255 + a / 2) / a).min(255) as u8;
-        out.extend_from_slice(&[ur, ug, ub, a as u8]);
-    }
-    out
+    data[idx] = (out_r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    data[idx + 1] = (out_g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    data[idx + 2] = (out_b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    data[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
 }

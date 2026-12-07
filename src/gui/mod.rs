@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{
     collections::hash_map::DefaultHasher,
@@ -25,17 +26,18 @@ use crate::tree::skia_renderer::SkiaTreeRenderer;
 mod attribute_tests;
 mod attributes_panel;
 #[cfg(test)]
+mod perf_bench;
+#[cfg(test)]
 mod render_tests;
 mod render_worker;
 mod shortcuts;
 use crate::tree::viewer::{SelectionMode, TextSearchType, TreeSnapshot, TreeViewer};
-use crate::tree::{NodeId, Tree, TreeBundle, TreeFileFormat};
+use crate::tree::{NodeId, Tree, TreeFileFormat};
 use crate::ui;
 use render_worker::{RenderJob, RenderWorker, SubmitStatus};
 
 pub struct FigTreeGui {
     config: AppConfig,
-    bundle: Option<TreeBundle>,
     tree_viewer: TreeViewer,
     status: String,
     last_error: Option<String>,
@@ -86,6 +88,7 @@ pub struct FigTreeGui {
     base_render_signature: Option<u64>,
     decor_render_signature: Option<u64>,
     interaction_render_signature: Option<u64>,
+    cached_display_layout: Option<CachedDisplayLayout>,
     cached_tip_label_hits_local: Vec<crate::tree::painter::TipLabelHit>,
     skia_renderer: SkiaTreeRenderer,
     pixels_per_point: f32,
@@ -124,6 +127,23 @@ pub struct FigTreeGui {
     pending_external_open: Option<PathBuf>,
     attribute_edit_key: String,
     attribute_edit_value: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DisplayLayoutCacheKey {
+    tree_revision: u64,
+    layout_type: crate::tree::layout::TreeLayoutType,
+    transform_branches_enabled: bool,
+    branch_transform: BranchTransform,
+    show_tip_labels: bool,
+    tip_label_font_size_bits: u32,
+    tip_label_font_family: TipLabelFontFamily,
+}
+
+struct CachedDisplayLayout {
+    key: DisplayLayoutCacheKey,
+    tree: Arc<Tree>,
+    layout: Arc<crate::tree::layout::TreeLayout>,
 }
 
 struct FullCanvasPreview {
@@ -383,232 +403,91 @@ fn apply_color_setting(settings: &BTreeMap<String, String>, key: &str, target: &
     }
 }
 
-fn layout_type_name(value: crate::tree::layout::TreeLayoutType) -> &'static str {
-    match value {
-        crate::tree::layout::TreeLayoutType::Rectangular => "rectangular",
-        crate::tree::layout::TreeLayoutType::Circular => "circular",
-        crate::tree::layout::TreeLayoutType::Radial => "radial",
-        crate::tree::layout::TreeLayoutType::Slanted => "slanted",
-        crate::tree::layout::TreeLayoutType::Cladogram => "cladogram",
-        crate::tree::layout::TreeLayoutType::Phylogram => "phylogram",
-        crate::tree::layout::TreeLayoutType::Daylight => "daylight",
-    }
+macro_rules! enum_str_codec {
+    ($name_fn:ident, $parse_fn:ident, $ty:path { $($variant:ident => $str:literal),+ $(,)? }) => {
+        fn $name_fn(value: $ty) -> &'static str {
+            match value {
+                $(<$ty>::$variant => $str,)+
+            }
+        }
+
+        fn $parse_fn(s: &str) -> Option<$ty> {
+            match s.trim().to_ascii_lowercase().as_str() {
+                $($str => Some(<$ty>::$variant),)+
+                _ => None,
+            }
+        }
+    };
 }
 
-fn parse_layout_type(s: &str) -> Option<crate::tree::layout::TreeLayoutType> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "rectangular" => Some(crate::tree::layout::TreeLayoutType::Rectangular),
-        "circular" => Some(crate::tree::layout::TreeLayoutType::Circular),
-        "radial" => Some(crate::tree::layout::TreeLayoutType::Radial),
-        "slanted" => Some(crate::tree::layout::TreeLayoutType::Slanted),
-        "cladogram" => Some(crate::tree::layout::TreeLayoutType::Cladogram),
-        "phylogram" => Some(crate::tree::layout::TreeLayoutType::Phylogram),
-        "daylight" => Some(crate::tree::layout::TreeLayoutType::Daylight),
-        _ => None,
-    }
-}
-
-fn selection_mode_name(value: SelectionMode) -> &'static str {
-    match value {
-        SelectionMode::Clade => "clade",
-        SelectionMode::Nodes => "nodes",
-        SelectionMode::Tips => "tips",
-        SelectionMode::Taxa => "taxa",
-    }
-}
-
-fn parse_selection_mode(s: &str) -> Option<SelectionMode> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "clade" => Some(SelectionMode::Clade),
-        "nodes" => Some(SelectionMode::Nodes),
-        "tips" => Some(SelectionMode::Tips),
-        "taxa" => Some(SelectionMode::Taxa),
-        _ => None,
-    }
-}
-
-fn root_method_name(value: RootMethod) -> &'static str {
-    match value {
-        RootMethod::UserSelection => "user_selection",
-        RootMethod::Midpoint => "midpoint",
-    }
-}
-
-fn parse_root_method(s: &str) -> Option<RootMethod> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "user_selection" => Some(RootMethod::UserSelection),
-        "midpoint" => Some(RootMethod::Midpoint),
-        _ => None,
-    }
-}
-
-fn node_ordering_name(value: NodeOrdering) -> &'static str {
-    match value {
-        NodeOrdering::Increasing => "increasing",
-        NodeOrdering::Decreasing => "decreasing",
-    }
-}
-
-fn parse_node_ordering(s: &str) -> Option<NodeOrdering> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "increasing" => Some(NodeOrdering::Increasing),
-        "decreasing" => Some(NodeOrdering::Decreasing),
-        _ => None,
-    }
-}
-
-fn branch_transform_name(value: BranchTransform) -> &'static str {
-    match value {
-        BranchTransform::Equal => "equal",
-        BranchTransform::Cladogram => "cladogram",
-        BranchTransform::Proportional => "proportional",
-    }
-}
-
-fn parse_branch_transform(s: &str) -> Option<BranchTransform> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "equal" => Some(BranchTransform::Equal),
-        "cladogram" => Some(BranchTransform::Cladogram),
-        "proportional" => Some(BranchTransform::Proportional),
-        _ => None,
-    }
-}
-
-fn shape_type_name(value: ShapeType) -> &'static str {
-    match value {
-        ShapeType::Circle => "circle",
-        ShapeType::Square => "square",
-        ShapeType::Diamond => "diamond",
-    }
-}
-
-fn parse_shape_type(s: &str) -> Option<ShapeType> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "circle" => Some(ShapeType::Circle),
-        "square" => Some(ShapeType::Square),
-        "diamond" => Some(ShapeType::Diamond),
-        _ => None,
-    }
-}
-
-fn shape_size_mode_name(value: ShapeSizeMode) -> &'static str {
-    match value {
-        ShapeSizeMode::Fixed => "fixed",
-        ShapeSizeMode::Attribute => "attribute",
-    }
-}
-
-fn parse_shape_size_mode(s: &str) -> Option<ShapeSizeMode> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "fixed" => Some(ShapeSizeMode::Fixed),
-        "attribute" => Some(ShapeSizeMode::Attribute),
-        _ => None,
-    }
-}
-
-fn shape_color_mode_name(value: ShapeColorMode) -> &'static str {
-    match value {
-        ShapeColorMode::UserSelection => "user_selection",
-        ShapeColorMode::Fixed => "fixed",
-    }
-}
-
-fn parse_shape_color_mode(s: &str) -> Option<ShapeColorMode> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "user_selection" => Some(ShapeColorMode::UserSelection),
-        "fixed" => Some(ShapeColorMode::Fixed),
-        _ => None,
-    }
-}
-
-fn tip_label_display_name(value: TipLabelDisplay) -> &'static str {
-    match value {
-        TipLabelDisplay::Names => "names",
-        TipLabelDisplay::Labels => "labels",
-        TipLabelDisplay::BranchLength => "branch_length",
-        TipLabelDisplay::Attribute => "attribute",
-    }
-}
-
-fn node_label_display_name(value: NodeLabelDisplay) -> &'static str {
-    match value {
-        NodeLabelDisplay::Names => "names",
-        NodeLabelDisplay::Labels => "labels",
-        NodeLabelDisplay::BranchLength => "branch_length",
-        NodeLabelDisplay::NodeHeight => "node_height",
-        NodeLabelDisplay::Attribute => "attribute",
-    }
-}
-
-fn parse_node_label_display(s: &str) -> Option<NodeLabelDisplay> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "names" => Some(NodeLabelDisplay::Names),
-        "labels" => Some(NodeLabelDisplay::Labels),
-        "branch_length" => Some(NodeLabelDisplay::BranchLength),
-        "node_height" => Some(NodeLabelDisplay::NodeHeight),
-        "attribute" => Some(NodeLabelDisplay::Attribute),
-        _ => None,
-    }
-}
-
-fn parse_tip_label_display(s: &str) -> Option<TipLabelDisplay> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "names" => Some(TipLabelDisplay::Names),
-        "labels" => Some(TipLabelDisplay::Labels),
-        "branch_length" => Some(TipLabelDisplay::BranchLength),
-        "attribute" => Some(TipLabelDisplay::Attribute),
-        _ => None,
-    }
-}
-
-fn branch_label_display_name(value: BranchLabelDisplay) -> &'static str {
-    match value {
-        BranchLabelDisplay::Names => "names",
-        BranchLabelDisplay::BranchLength => "branch_length",
-        BranchLabelDisplay::Attribute => "attribute",
-    }
-}
-
-fn parse_branch_label_display(s: &str) -> Option<BranchLabelDisplay> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "names" => Some(BranchLabelDisplay::Names),
-        "branch_length" => Some(BranchLabelDisplay::BranchLength),
-        "attribute" => Some(BranchLabelDisplay::Attribute),
-        _ => None,
-    }
-}
-
-fn tip_label_font_name(value: TipLabelFontFamily) -> &'static str {
-    match value {
-        TipLabelFontFamily::Proportional => "proportional",
-        TipLabelFontFamily::Monospace => "monospace",
-    }
-}
-
-fn parse_tip_label_font_family(s: &str) -> Option<TipLabelFontFamily> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "proportional" => Some(TipLabelFontFamily::Proportional),
-        "monospace" => Some(TipLabelFontFamily::Monospace),
-        _ => None,
-    }
-}
-
-fn tip_label_number_format_name(value: TipLabelNumberFormat) -> &'static str {
-    match value {
-        TipLabelNumberFormat::Decimal => "decimal",
-        TipLabelNumberFormat::Scientific => "scientific",
-        TipLabelNumberFormat::Percentage => "percentage",
-    }
-}
-
-fn parse_tip_label_number_format(s: &str) -> Option<TipLabelNumberFormat> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "decimal" => Some(TipLabelNumberFormat::Decimal),
-        "scientific" => Some(TipLabelNumberFormat::Scientific),
-        "percentage" => Some(TipLabelNumberFormat::Percentage),
-        _ => None,
-    }
-}
+enum_str_codec!(layout_type_name, parse_layout_type, crate::tree::layout::TreeLayoutType {
+    Rectangular => "rectangular",
+    Circular => "circular",
+    Radial => "radial",
+    Slanted => "slanted",
+    Cladogram => "cladogram",
+    Phylogram => "phylogram",
+    Daylight => "daylight",
+});
+enum_str_codec!(selection_mode_name, parse_selection_mode, SelectionMode {
+    Clade => "clade",
+    Nodes => "nodes",
+    Tips => "tips",
+    Taxa => "taxa",
+});
+enum_str_codec!(root_method_name, parse_root_method, RootMethod {
+    UserSelection => "user_selection",
+    Midpoint => "midpoint",
+});
+enum_str_codec!(node_ordering_name, parse_node_ordering, NodeOrdering {
+    Increasing => "increasing",
+    Decreasing => "decreasing",
+});
+enum_str_codec!(branch_transform_name, parse_branch_transform, BranchTransform {
+    Equal => "equal",
+    Cladogram => "cladogram",
+    Proportional => "proportional",
+});
+enum_str_codec!(shape_type_name, parse_shape_type, ShapeType {
+    Circle => "circle",
+    Square => "square",
+    Diamond => "diamond",
+});
+enum_str_codec!(shape_size_mode_name, parse_shape_size_mode, ShapeSizeMode {
+    Fixed => "fixed",
+    Attribute => "attribute",
+});
+enum_str_codec!(shape_color_mode_name, parse_shape_color_mode, ShapeColorMode {
+    UserSelection => "user_selection",
+    Fixed => "fixed",
+});
+enum_str_codec!(tip_label_display_name, parse_tip_label_display, TipLabelDisplay {
+    Names => "names",
+    Labels => "labels",
+    BranchLength => "branch_length",
+    Attribute => "attribute",
+});
+enum_str_codec!(node_label_display_name, parse_node_label_display, NodeLabelDisplay {
+    Names => "names",
+    Labels => "labels",
+    BranchLength => "branch_length",
+    NodeHeight => "node_height",
+    Attribute => "attribute",
+});
+enum_str_codec!(branch_label_display_name, parse_branch_label_display, BranchLabelDisplay {
+    Names => "names",
+    BranchLength => "branch_length",
+    Attribute => "attribute",
+});
+enum_str_codec!(tip_label_font_name, parse_tip_label_font_family, TipLabelFontFamily {
+    Proportional => "proportional",
+    Monospace => "monospace",
+});
+enum_str_codec!(tip_label_number_format_name, parse_tip_label_number_format, TipLabelNumberFormat {
+    Decimal => "decimal",
+    Scientific => "scientific",
+    Percentage => "percentage",
+});
 
 impl FigTreeGui {
     const MAX_RENDER_PIXELS: f32 = 16_000_000.0;
@@ -630,7 +509,6 @@ impl FigTreeGui {
 
         let mut app = Self {
             config,
-            bundle: None,
             tree_viewer: TreeViewer::new(),
             status: String::from("Load a tree file to begin."),
             last_error: None,
@@ -692,6 +570,7 @@ impl FigTreeGui {
             base_render_signature: None,
             decor_render_signature: None,
             interaction_render_signature: None,
+            cached_display_layout: None,
             cached_tip_label_hits_local: Vec::new(),
             skia_renderer: SkiaTreeRenderer::new(),
             pixels_per_point: 1.0,
@@ -835,6 +714,7 @@ impl FigTreeGui {
         self.base_render_signature = None;
         self.decor_render_signature = None;
         self.interaction_render_signature = None;
+        self.cached_display_layout = None;
         self.base_tree_texture = None;
         self.decor_tree_texture = None;
         self.interaction_tree_texture = None;
@@ -867,24 +747,39 @@ impl FigTreeGui {
     fn receive_render_result(&mut self, ctx: &egui::Context) {
         if let Some(result) = self.render_worker.try_recv() {
             if Some(result.job_id) == self.pending_job_id {
+                let new_raster_size = self.pending_raster_size.take();
+                let new_viewport_origin = self.pending_viewport_origin.take();
+                let geometry_changed = self.texture_raster_size != new_raster_size
+                    || self.texture_viewport_origin != new_viewport_origin;
+
                 // New handles keep the cached full canvas intact when a tile arrives.
-                self.base_tree_texture = Some(ctx.load_texture(
-                    "tree_canvas_base",
-                    result.base.image,
-                    egui::TextureOptions::LINEAR,
-                ));
-                self.decor_tree_texture = Some(ctx.load_texture(
-                    "tree_canvas_decor",
-                    result.decor.image,
-                    egui::TextureOptions::LINEAR,
-                ));
-                self.base_render_signature = self.pending_base_sig.take();
-                self.decor_render_signature = self.pending_decor_sig.take();
-                self.texture_raster_size = self.pending_raster_size.take();
-                self.texture_viewport_origin = self.pending_viewport_origin.take();
-                self.cached_tip_label_hits_local = result.decor.tip_label_hits;
-                self.interaction_tree_texture = None;
-                self.interaction_render_signature = None;
+                if let Some(base) = result.base {
+                    self.base_tree_texture = Some(ctx.load_texture(
+                        "tree_canvas_base",
+                        base.image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    self.base_render_signature = self.pending_base_sig.take();
+                } else {
+                    self.pending_base_sig = None;
+                }
+                if let Some(decor) = result.decor {
+                    self.decor_tree_texture = Some(ctx.load_texture(
+                        "tree_canvas_decor",
+                        decor.image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    self.decor_render_signature = self.pending_decor_sig.take();
+                    self.cached_tip_label_hits_local = decor.tip_label_hits;
+                } else {
+                    self.pending_decor_sig = None;
+                }
+                self.texture_raster_size = new_raster_size;
+                self.texture_viewport_origin = new_viewport_origin;
+                if geometry_changed {
+                    self.interaction_tree_texture = None;
+                    self.interaction_render_signature = None;
+                }
                 self.pending_job_id = None;
 
                 if self.texture_viewport_origin.is_none() {
@@ -893,13 +788,23 @@ impl FigTreeGui {
                         &self.decor_tree_texture,
                         self.texture_raster_size,
                     ) {
+                        let existing_interaction = if !geometry_changed {
+                            self.interaction_tree_texture.clone()
+                        } else {
+                            None
+                        };
+                        let existing_interaction_sig = if !geometry_changed {
+                            self.interaction_render_signature
+                        } else {
+                            None
+                        };
                         self.full_canvas_preview = Some(FullCanvasPreview {
                             base: base.clone(),
                             decor: decor.clone(),
-                            interaction: None,
+                            interaction: existing_interaction,
                             base_signature: self.base_render_signature,
                             decor_signature: self.decor_render_signature,
-                            interaction_signature: None,
+                            interaction_signature: existing_interaction_sig,
                             raster_size,
                             tip_label_hits: self.cached_tip_label_hits_local.clone(),
                         });
@@ -1281,7 +1186,13 @@ impl FigTreeGui {
                 } else {
                     self.export_feedback = None;
                 }
-                self.tree_viewer.set_trees(bundle.trees.clone());
+                let format = bundle.format;
+                let rtr_metadata = if format == TreeFileFormat::Rtr {
+                    Some(bundle.metadata)
+                } else {
+                    None
+                };
+                self.tree_viewer.set_trees(bundle.trees);
                 self.tree_painter.clear_color_overrides();
                 self.tree_painter.branch_colour_mapping = Default::default();
                 self.tree_painter.tip_label_colour_mapping = Default::default();
@@ -1311,17 +1222,11 @@ impl FigTreeGui {
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.config.tree_path = Some(path);
-                let rtr_metadata = if bundle.format == TreeFileFormat::Rtr {
-                    Some(bundle.metadata.clone())
-                } else {
-                    None
-                };
-                self.rtr_save_path = if bundle.format == TreeFileFormat::Rtr {
+                self.rtr_save_path = if format == TreeFileFormat::Rtr {
                     self.config.tree_path.clone()
                 } else {
                     None
                 };
-                self.bundle = Some(bundle);
                 if let Some(metadata) = rtr_metadata {
                     self.apply_rtr_settings(&metadata);
                 }
@@ -1440,14 +1345,13 @@ impl FigTreeGui {
     }
 
     fn save_rtr_to_path(&mut self, path: &std::path::Path) {
-        let trees = self.tree_viewer.trees().to_vec();
-        if trees.is_empty() {
+        if self.tree_viewer.trees().is_empty() {
             self.last_error = Some("No tree loaded".to_string());
             return;
         }
 
         let settings = self.collect_rtr_settings();
-        match io::save_rtr(path, &trees, &settings) {
+        match io::save_rtr(path, self.tree_viewer.trees(), &settings) {
             Ok(_) => {
                 self.status = format!("Successfully saved RTR to {}", path.display());
                 self.last_error = None;
@@ -2273,208 +2177,157 @@ impl FigTreeGui {
     }
 
     fn export_vector_format(&mut self, path: &std::path::Path, format: ExportFormat) {
-        // Get current tree and layout
-        if let Some(mut tree) = self.tree_viewer.current_tree().cloned() {
-            // Apply branch transformation if enabled
-            if self.transform_branches_enabled {
-                match self.branch_transform {
-                    BranchTransform::Equal => tree.apply_equal_transform(),
-                    BranchTransform::Cladogram => tree.apply_cladogram_transform(),
-                    BranchTransform::Proportional => tree.apply_proportional_transform(),
-                }
-            }
-
-            if let Some(layout) =
-                crate::tree::layout::TreeLayout::from_tree(&tree, self.current_layout).map(
-                    |layout| {
-                        layout.with_tip_labels(
-                            &tree,
-                            self.tree_painter.show_tip_labels,
-                            self.tree_painter.tip_label_font_size,
-                            self.tree_painter.tip_label_font_family.into_font_family(),
-                        )
-                    },
-                )
-            {
-                // Apply zoom and expansion effects (only for Rectangular and Slanted layouts)
-                let expansion = if matches!(
-                    self.current_layout,
-                    crate::tree::layout::TreeLayoutType::Rectangular
-                        | crate::tree::layout::TreeLayoutType::Slanted
-                ) {
-                    self.tree_viewer.vertical_expansion()
-                } else {
-                    1.0
-                };
-
-                let zoom = if matches!(
-                    self.current_layout,
-                    crate::tree::layout::TreeLayoutType::Rectangular
-                        | crate::tree::layout::TreeLayoutType::Slanted
-                ) {
-                    self.tree_viewer.zoom.max(1.0)
-                } else {
-                    1.0
-                };
-
-                // Base dimensions for export
-                let base_width = 1200.0;
-                let base_height = 900.0;
-
-                // Apply zoom and expansion to dimensions
-                let width = base_width * zoom;
-                let height = base_height * expansion * zoom;
-
-                let result = match format {
-                    ExportFormat::Svg => crate::export::export_svg(
-                        &tree,
-                        &layout,
-                        &self.tree_painter,
-                        path,
-                        width,
-                        height,
-                    ),
-                    ExportFormat::Pdf => crate::export::export_pdf(
-                        &tree,
-                        &layout,
-                        &self.tree_painter,
-                        path,
-                        width,
-                        height,
-                    ),
-                    _ => Err("Unsupported export format".to_string()),
-                };
-
-                match result {
-                    Ok(_) => {
-                        self.status = format!("Successfully exported to {}", path.display());
-                        self.last_error = None;
-                    }
-                    Err(e) => {
-                        self.last_error = Some(format!("Failed to export: {}", e));
-                    }
-                }
-            } else {
-                self.last_error = Some("Failed to create tree layout".to_string());
-            }
-        } else {
+        if self.tree_viewer.current_tree().is_none() {
             self.last_error = Some("No tree loaded".to_string());
+            return;
+        }
+        let Some((tree, layout)) = self.build_display_tree_layout() else {
+            self.last_error = Some("Failed to create tree layout".to_string());
+            return;
+        };
+
+        // Apply zoom and expansion effects (only for Rectangular and Slanted layouts)
+        let expansion = if matches!(
+            self.current_layout,
+            crate::tree::layout::TreeLayoutType::Rectangular
+                | crate::tree::layout::TreeLayoutType::Slanted
+        ) {
+            self.tree_viewer.vertical_expansion()
+        } else {
+            1.0
+        };
+
+        let zoom = if matches!(
+            self.current_layout,
+            crate::tree::layout::TreeLayoutType::Rectangular
+                | crate::tree::layout::TreeLayoutType::Slanted
+        ) {
+            self.tree_viewer.zoom.max(1.0)
+        } else {
+            1.0
+        };
+
+        // Base dimensions for export
+        let base_width = 1200.0;
+        let base_height = 900.0;
+
+        // Apply zoom and expansion to dimensions
+        let width = base_width * zoom;
+        let height = base_height * expansion * zoom;
+
+        let result = match format {
+            ExportFormat::Svg => {
+                crate::export::export_svg(&tree, &layout, &self.tree_painter, path, width, height)
+            }
+            ExportFormat::Pdf => {
+                crate::export::export_pdf(&tree, &layout, &self.tree_painter, path, width, height)
+            }
+            _ => Err("Unsupported export format".to_string()),
+        };
+
+        match result {
+            Ok(_) => {
+                self.status = format!("Successfully exported to {}", path.display());
+                self.last_error = None;
+            }
+            Err(e) => {
+                self.last_error = Some(format!("Failed to export: {}", e));
+            }
         }
     }
 
     fn export_raster_format(&mut self, path: &std::path::Path, format: ExportFormat) {
         // Render offscreen at higher resolution to avoid low-quality screenshot exports.
-        if let Some(mut tree) = self.tree_viewer.current_tree().cloned() {
-            if self.transform_branches_enabled {
-                match self.branch_transform {
-                    BranchTransform::Equal => tree.apply_equal_transform(),
-                    BranchTransform::Cladogram => tree.apply_cladogram_transform(),
-                    BranchTransform::Proportional => tree.apply_proportional_transform(),
-                }
-            }
-
-            if let Some(layout) =
-                crate::tree::layout::TreeLayout::from_tree(&tree, self.current_layout).map(
-                    |layout| {
-                        layout.with_tip_labels(
-                            &tree,
-                            self.tree_painter.show_tip_labels,
-                            self.tree_painter.tip_label_font_size,
-                            self.tree_painter.tip_label_font_family.into_font_family(),
-                        )
-                    },
-                )
-            {
-                let expansion = if matches!(
-                    self.current_layout,
-                    crate::tree::layout::TreeLayoutType::Rectangular
-                        | crate::tree::layout::TreeLayoutType::Slanted
-                ) {
-                    self.tree_viewer.vertical_expansion()
-                } else {
-                    1.0
-                };
-
-                let zoom = if matches!(
-                    self.current_layout,
-                    crate::tree::layout::TreeLayoutType::Rectangular
-                        | crate::tree::layout::TreeLayoutType::Slanted
-                ) {
-                    self.tree_viewer.zoom.max(1.0)
-                } else {
-                    1.0
-                };
-
-                let base_width = 1200.0;
-                let base_height = 900.0;
-                let export_scale = 2.0;
-                let width = base_width * zoom * export_scale;
-                let height = base_height * expansion * zoom * export_scale;
-
-                // Scale geometry-sensitive painter parameters for high-resolution raster export.
-                // This keeps node bars and tip/node shape sizes visually consistent with line/text scaling.
-                let mut export_painter = self.tree_painter.clone();
-                export_painter.node_bar_thickness *= export_scale;
-                export_painter.tip_shape_max_size *= export_scale;
-                export_painter.tip_shape_min_size *= export_scale;
-                export_painter.node_shape_max_size *= export_scale;
-                export_painter.node_shape_min_size *= export_scale;
-
-                let mut scene = crate::export::svg::build_export_scene(
-                    &tree,
-                    &layout,
-                    &export_painter,
-                    width,
-                    height,
-                );
-                for primitive in &mut scene.primitives {
-                    match primitive {
-                        crate::tree::scene_graph::ScenePrimitive::Text { size, .. } => {
-                            *size *= export_scale;
-                        }
-                        crate::tree::scene_graph::ScenePrimitive::StrokeLine { style, .. }
-                        | crate::tree::scene_graph::ScenePrimitive::StrokePolyline {
-                            style, ..
-                        }
-                        | crate::tree::scene_graph::ScenePrimitive::StrokeCircularBranch {
-                            style,
-                            ..
-                        } => {
-                            style.width *= export_scale;
-                            if let Some((dash, gap)) = &mut style.dash {
-                                *dash *= export_scale;
-                                *gap *= export_scale;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                let export_area = width * height;
-                let export_resolution_scale = if export_area > Self::MAX_RENDER_PIXELS {
-                    (Self::MAX_RENDER_PIXELS / export_area).sqrt()
-                } else {
-                    1.0
-                };
-                let image = self
-                    .skia_renderer
-                    .render_scene_to_image(&scene, 1.0, export_resolution_scale)
-                    .map(|out| out.image);
-
-                match image.and_then(|img| self.save_color_image_to_file(&img, path, format)) {
-                    Ok(_) => {
-                        self.status = format!("Successfully exported to {}", path.display());
-                        self.last_error = None;
-                    }
-                    Err(e) => {
-                        self.last_error = Some(format!("Failed to export: {}", e));
-                    }
-                }
-            } else {
-                self.last_error = Some("Failed to create tree layout".to_string());
-            }
-        } else {
+        if self.tree_viewer.current_tree().is_none() {
             self.last_error = Some("No tree loaded".to_string());
+            return;
+        }
+        let Some((tree, layout)) = self.build_display_tree_layout() else {
+            self.last_error = Some("Failed to create tree layout".to_string());
+            return;
+        };
+
+        let expansion = if matches!(
+            self.current_layout,
+            crate::tree::layout::TreeLayoutType::Rectangular
+                | crate::tree::layout::TreeLayoutType::Slanted
+        ) {
+            self.tree_viewer.vertical_expansion()
+        } else {
+            1.0
+        };
+
+        let zoom = if matches!(
+            self.current_layout,
+            crate::tree::layout::TreeLayoutType::Rectangular
+                | crate::tree::layout::TreeLayoutType::Slanted
+        ) {
+            self.tree_viewer.zoom.max(1.0)
+        } else {
+            1.0
+        };
+
+        let base_width = 1200.0;
+        let base_height = 900.0;
+        let export_scale = 2.0;
+        let width = base_width * zoom * export_scale;
+        let height = base_height * expansion * zoom * export_scale;
+
+        // Scale geometry-sensitive painter parameters for high-resolution raster export.
+        // This keeps node bars and tip/node shape sizes visually consistent with line/text scaling.
+        let mut export_painter = self.tree_painter.clone();
+        export_painter.node_bar_thickness *= export_scale;
+        export_painter.tip_shape_max_size *= export_scale;
+        export_painter.tip_shape_min_size *= export_scale;
+        export_painter.node_shape_max_size *= export_scale;
+        export_painter.node_shape_min_size *= export_scale;
+
+        let mut scene = crate::export::svg::build_export_scene(
+            &tree,
+            &layout,
+            &export_painter,
+            width,
+            height,
+        );
+        for primitive in &mut scene.primitives {
+            match primitive {
+                crate::tree::scene_graph::ScenePrimitive::Text { size, .. } => {
+                    *size *= export_scale;
+                }
+                crate::tree::scene_graph::ScenePrimitive::StrokeLine { style, .. }
+                | crate::tree::scene_graph::ScenePrimitive::StrokePolyline { style, .. }
+                | crate::tree::scene_graph::ScenePrimitive::StrokeCircularBranch {
+                    style, ..
+                } => {
+                    style.width *= export_scale;
+                    if let Some((dash, gap)) = &mut style.dash {
+                        *dash *= export_scale;
+                        *gap *= export_scale;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let export_area = width * height;
+        let export_resolution_scale = if export_area > Self::MAX_RENDER_PIXELS {
+            (Self::MAX_RENDER_PIXELS / export_area).sqrt()
+        } else {
+            1.0
+        };
+        let image = self
+            .skia_renderer
+            .render_scene_to_image(&scene, 1.0, export_resolution_scale)
+            .map(|out| out.image);
+
+        match image.and_then(|img| self.save_color_image_to_file(&img, path, format)) {
+            Ok(_) => {
+                self.status = format!("Successfully exported to {}", path.display());
+                self.last_error = None;
+            }
+            Err(e) => {
+                self.last_error = Some(format!("Failed to export: {}", e));
+            }
         }
     }
 
@@ -2566,25 +2419,52 @@ impl FigTreeGui {
     }
 
     fn build_display_tree_layout(
-        &self,
-    ) -> Option<(crate::tree::Tree, crate::tree::layout::TreeLayout)> {
-        let mut tree = self.tree_viewer.current_tree()?.clone();
+        &mut self,
+    ) -> Option<(Arc<Tree>, Arc<crate::tree::layout::TreeLayout>)> {
+        let key = DisplayLayoutCacheKey {
+            tree_revision: self.tree_viewer.tree_revision(),
+            layout_type: self.current_layout,
+            transform_branches_enabled: self.transform_branches_enabled,
+            branch_transform: self.branch_transform,
+            show_tip_labels: self.tree_painter.show_tip_labels,
+            tip_label_font_size_bits: self.tree_painter.tip_label_font_size.to_bits(),
+            tip_label_font_family: self.tree_painter.tip_label_font_family,
+        };
 
-        if self.transform_branches_enabled {
-            match self.branch_transform {
-                BranchTransform::Equal => tree.apply_equal_transform(),
-                BranchTransform::Cladogram => tree.apply_cladogram_transform(),
-                BranchTransform::Proportional => tree.apply_proportional_transform(),
+        if let Some(cached) = &self.cached_display_layout {
+            if cached.key == key {
+                return Some((Arc::clone(&cached.tree), Arc::clone(&cached.layout)));
             }
         }
 
-        let layout = crate::tree::layout::TreeLayout::from_tree(&tree, self.current_layout)?
-            .with_tip_labels(
-                &tree,
-                self.tree_painter.show_tip_labels,
-                self.tree_painter.tip_label_font_size,
-                self.tree_painter.tip_label_font_family.into_font_family(),
-            );
+        let source_tree = self.tree_viewer.current_tree_arc()?;
+        let tree = if self.transform_branches_enabled {
+            let mut transformed = (*source_tree).clone();
+            match self.branch_transform {
+                BranchTransform::Equal => transformed.apply_equal_transform(),
+                BranchTransform::Cladogram => transformed.apply_cladogram_transform(),
+                BranchTransform::Proportional => transformed.apply_proportional_transform(),
+            }
+            Arc::new(transformed)
+        } else {
+            source_tree
+        };
+
+        let layout = Arc::new(
+            crate::tree::layout::TreeLayout::from_tree(&tree, self.current_layout)?
+                .with_tip_labels(
+                    &tree,
+                    self.tree_painter.show_tip_labels,
+                    self.tree_painter.tip_label_font_size,
+                    self.tree_painter.tip_label_font_family.into_font_family(),
+                ),
+        );
+
+        self.cached_display_layout = Some(CachedDisplayLayout {
+            key,
+            tree: Arc::clone(&tree),
+            layout: Arc::clone(&layout),
+        });
 
         Some((tree, layout))
     }
@@ -2596,113 +2476,15 @@ impl FigTreeGui {
         c.a().hash(h);
     }
 
-    fn hash_node_set<H: Hasher>(h: &mut H, set: &std::collections::HashSet<NodeId>) {
-        let mut ids: Vec<_> = set.iter().copied().collect();
-        ids.sort_unstable();
-        ids.hash(h);
-    }
-
-    fn hash_tree<H: Hasher>(h: &mut H, tree: &crate::tree::Tree) {
-        tree.id.hash(h);
-        tree.root.hash(h);
-        tree.nodes.len().hash(h);
-        tree.internal_label_mode.hash(h);
-        for n in &tree.nodes {
-            n.id.hash(h);
-            n.parent.hash(h);
-            n.length.map(f64::to_bits).hash(h);
-            n.name.hash(h);
-            n.label.hash(h);
-            n.children.hash(h);
-            n.name_quoted.hash(h);
-            let mut attributes: Vec<_> = n.attributes.iter().collect();
-            attributes.sort_by(|a, b| a.0.cmp(b.0));
-            attributes.hash(h);
-        }
-    }
-
-    fn hash_branch_overrides<H: Hasher>(
-        h: &mut H,
-        tree: &crate::tree::Tree,
-        painter: &crate::tree::painter::TreePainter,
-    ) {
-        for node in &tree.nodes {
-            node.id.hash(h);
-            if let Some(color) = painter.branch_color_override(node.id) {
-                1u8.hash(h);
-                Self::hash_color(h, color);
-            } else {
-                0u8.hash(h);
-            }
-        }
-    }
-
-    fn hash_tip_label_overrides<H: Hasher>(
-        h: &mut H,
-        tree: &crate::tree::Tree,
-        painter: &crate::tree::painter::TreePainter,
-    ) {
-        for node in &tree.nodes {
-            node.id.hash(h);
-            if let Some(color) = painter.tip_label_color_override(node.id) {
-                1u8.hash(h);
-                Self::hash_color(h, color);
-            } else {
-                0u8.hash(h);
-            }
-        }
-    }
-
-    fn hash_tip_shape_overrides<H: Hasher>(
-        h: &mut H,
-        tree: &crate::tree::Tree,
-        painter: &crate::tree::painter::TreePainter,
-    ) {
-        for node in &tree.nodes {
-            node.id.hash(h);
-            if let Some(color) = painter.tip_shape_color_override(node.id) {
-                1u8.hash(h);
-                Self::hash_color(h, color);
-            } else {
-                0u8.hash(h);
-            }
-        }
-    }
-
-    fn hash_node_shape_overrides<H: Hasher>(
-        h: &mut H,
-        tree: &crate::tree::Tree,
-        painter: &crate::tree::painter::TreePainter,
-    ) {
-        for node in &tree.nodes {
-            node.id.hash(h);
-            if let Some(color) = painter.node_shape_color_override(node.id) {
-                1u8.hash(h);
-                Self::hash_color(h, color);
-            } else {
-                0u8.hash(h);
-            }
-        }
-    }
-
-    fn hash_clade_highlights<H: Hasher>(h: &mut H, painter: &crate::tree::painter::TreePainter) {
-        let mut highlighted: Vec<_> = painter.highlighted_clades().iter().collect();
-        highlighted.sort_by_key(|(node_id, _)| **node_id);
-        for (node_id, color) in highlighted {
-            node_id.hash(h);
-            Self::hash_color(h, *color);
-        }
-    }
-
     fn hash_shared_render_state<H: Hasher>(
         &self,
         h: &mut H,
-        tree: &crate::tree::Tree,
+        _tree: &crate::tree::Tree,
         canvas_width: f32,
         canvas_height: f32,
         viewport_origin: Option<egui::Vec2>,
     ) {
-        Self::hash_tree(h, tree);
+        self.tree_viewer.tree_revision().hash(h);
         self.tree_painter.tip_label_attribute.hash(h);
         self.tree_painter.branch_label_attribute.hash(h);
         // Mapping settings participate in every layer's signature so attribute
@@ -2760,8 +2542,12 @@ impl FigTreeGui {
         Self::hash_color(&mut hasher, self.tree_painter.branch_stroke.color);
         Self::hash_color(&mut hasher, self.tree_painter.background_color);
         Self::hash_color(&mut hasher, self.tree_painter.canvas_color);
-        Self::hash_branch_overrides(&mut hasher, tree, &self.tree_painter);
-        Self::hash_clade_highlights(&mut hasher, &self.tree_painter);
+        self.tree_painter
+            .branch_color_overrides_revision()
+            .hash(&mut hasher);
+        self.tree_painter
+            .highlighted_clades_revision()
+            .hash(&mut hasher);
         hasher.finish()
     }
 
@@ -2866,9 +2652,15 @@ impl FigTreeGui {
             .hash(&mut hasher);
 
         self.tree_painter.align_tip_labels.hash(&mut hasher);
-        Self::hash_tip_label_overrides(&mut hasher, tree, &self.tree_painter);
-        Self::hash_tip_shape_overrides(&mut hasher, tree, &self.tree_painter);
-        Self::hash_node_shape_overrides(&mut hasher, tree, &self.tree_painter);
+        self.tree_painter
+            .tip_label_color_overrides_revision()
+            .hash(&mut hasher);
+        self.tree_painter
+            .tip_shape_color_overrides_revision()
+            .hash(&mut hasher);
+        self.tree_painter
+            .node_shape_color_overrides_revision()
+            .hash(&mut hasher);
         hasher.finish()
     }
 
@@ -2889,8 +2681,7 @@ impl FigTreeGui {
         );
 
         self.tree_viewer.selection_mode().hash(&mut hasher);
-        Self::hash_node_set(&mut hasher, self.tree_viewer.selected_nodes());
-        Self::hash_node_set(&mut hasher, self.tree_viewer.selected_tips());
+        self.tree_viewer.selection_revision().hash(&mut hasher);
 
         self.tree_painter.show_tip_labels.hash(&mut hasher);
         self.tree_painter.tip_label_display.hash(&mut hasher);
@@ -3258,9 +3049,11 @@ impl FigTreeGui {
             let needs_interaction = self.interaction_tree_texture.is_none()
                 || self.interaction_render_signature != Some(interaction_signature);
 
-            // ── Dispatch background job for base+decor if signatures changed ────────
-            let already_dispatched = self.pending_base_sig == Some(base_signature)
-                && self.pending_decor_sig == Some(decor_signature);
+            // ── Dispatch background job for only the dirty layer(s) ────────────────
+            let base_pending_ok = !needs_base || self.pending_base_sig == Some(base_signature);
+            let decor_pending_ok = !needs_decor || self.pending_decor_sig == Some(decor_signature);
+            let already_dispatched =
+                self.pending_job_id.is_some() && base_pending_ok && decor_pending_ok;
 
             // During live/debounce: keep showing previous textures (GPU-scaled into
             // display_rect). On settle, signatures include zoomed size → one sharp job.
@@ -3274,36 +3067,45 @@ impl FigTreeGui {
                     // Keep showing the previous textures. Once the in-flight job
                     // completes, the next frame submits the latest render state.
                 } else if let Some((tree, layout)) = self.build_display_tree_layout() {
-                    let selected_nodes = self.tree_viewer.selected_nodes().clone();
-                    let selected_tips = self.tree_viewer.selected_tips().clone();
+                    let selected_nodes = self.tree_viewer.selected_nodes();
+                    let selected_tips = self.tree_viewer.selected_tips();
+                    let selection_mode = Some(self.tree_viewer.selection_mode());
                     let ppp = self.pixels_per_point;
 
-                    let base_scene = build_tree_scene(
-                        &tree,
-                        &layout,
-                        &self.tree_painter,
-                        &selected_nodes,
-                        &selected_tips,
-                        raster_rect,
-                        scene_inner,
-                        scene_inner,
-                        1.0,
-                        Some(self.tree_viewer.selection_mode()),
-                        SceneLayer::Base,
-                    );
-                    let decor_scene = build_tree_scene(
-                        &tree,
-                        &layout,
-                        &self.tree_painter,
-                        &selected_nodes,
-                        &selected_tips,
-                        raster_rect,
-                        scene_inner,
-                        scene_inner,
-                        1.0,
-                        Some(self.tree_viewer.selection_mode()),
-                        SceneLayer::Decor,
-                    );
+                    let base_scene = if needs_base {
+                        Some(build_tree_scene(
+                            &tree,
+                            &layout,
+                            &self.tree_painter,
+                            selected_nodes,
+                            selected_tips,
+                            raster_rect,
+                            scene_inner,
+                            scene_inner,
+                            1.0,
+                            selection_mode,
+                            SceneLayer::Base,
+                        ))
+                    } else {
+                        None
+                    };
+                    let decor_scene = if needs_decor {
+                        Some(build_tree_scene(
+                            &tree,
+                            &layout,
+                            &self.tree_painter,
+                            selected_nodes,
+                            selected_tips,
+                            raster_rect,
+                            scene_inner,
+                            scene_inner,
+                            1.0,
+                            selection_mode,
+                            SceneLayer::Decor,
+                        ))
+                    } else {
+                        None
+                    };
 
                     let job_id = self.next_job_id;
                     self.next_job_id += 1;
@@ -3317,8 +3119,8 @@ impl FigTreeGui {
                     }) {
                         SubmitStatus::Submitted => {
                             self.pending_job_id = Some(job_id);
-                            self.pending_base_sig = Some(base_signature);
-                            self.pending_decor_sig = Some(decor_signature);
+                            self.pending_base_sig = needs_base.then_some(base_signature);
+                            self.pending_decor_sig = needs_decor.then_some(decor_signature);
                             self.pending_raster_size =
                                 Some(egui::vec2(raster_width, raster_height));
                             self.pending_viewport_origin = viewport_origin;
@@ -3419,14 +3221,14 @@ impl FigTreeGui {
                 }
             }
 
-            // Tip hits are in the texture's logical raster space; map to display.
-            // Viewport tiles are 1:1 with an origin offset; full/preview may be scaled.
-            let tip_label_hits: Vec<_> = {
-                let tex = self
-                    .texture_raster_size
-                    .unwrap_or(egui::vec2(raster_width, raster_height));
-                let origin = self.texture_viewport_origin.unwrap_or(egui::Vec2::ZERO);
-                let is_viewport = self.texture_viewport_origin.is_some();
+            // Tip hits are in the texture's logical raster space; map to display
+            // lazily only when needed (auto-scroll or click hit-testing).
+            let map_tip_label_hits = |cached: &[crate::tree::painter::TipLabelHit],
+                                      tex_size: Option<egui::Vec2>,
+                                      tex_origin: Option<egui::Vec2>| {
+                let tex = tex_size.unwrap_or(egui::vec2(raster_width, raster_height));
+                let origin = tex_origin.unwrap_or(egui::Vec2::ZERO);
+                let is_viewport = tex_origin.is_some();
                 let hit_scale = if is_viewport {
                     egui::vec2(1.0, 1.0)
                 } else {
@@ -3436,7 +3238,7 @@ impl FigTreeGui {
                     )
                 };
                 let base = display_rect.min + origin;
-                self.cached_tip_label_hits_local
+                cached
                     .iter()
                     .cloned()
                     .map(|mut hit| {
@@ -3457,12 +3259,17 @@ impl FigTreeGui {
                             );
                         hit
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             };
 
             self.tree_canvas_rect = Some(display_rect);
 
             if self.pending_filter_auto_scroll {
+                let tip_label_hits = map_tip_label_hits(
+                    &self.cached_tip_label_hits_local,
+                    self.texture_raster_size,
+                    self.texture_viewport_origin,
+                );
                 let selected_tips = self.tree_viewer.selected_tips();
                 let first_hit = tip_label_hits
                     .iter()
@@ -3478,6 +3285,11 @@ impl FigTreeGui {
 
             if response.clicked() {
                 if let Some(pointer_pos) = response.interact_pointer_pos() {
+                    let tip_label_hits = map_tip_label_hits(
+                        &self.cached_tip_label_hits_local,
+                        self.texture_raster_size,
+                        self.texture_viewport_origin,
+                    );
                     if let Some((tree, layout)) = self.build_display_tree_layout() {
                         let mut handled = false;
                         let mode = self.tree_viewer.selection_mode();
@@ -6208,20 +6020,18 @@ impl eframe::App for FigTreeGui {
 
         // Main area for tree display (wide)
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(_bundle) = &self.bundle {
-                if let Some(tree) = self.tree_viewer.current_tree() {
-                    let caption = tree
-                        .label
-                        .as_ref()
-                        .map(|label| label.as_str())
-                        .unwrap_or("Selected tree");
-                    ui.label(format!("Viewing: {caption} ({} leaves)", tree.leaf_count()));
-                    egui::ScrollArea::both()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.draw_tree_canvas(ui);
-                        });
-                }
+            if let Some(tree) = self.tree_viewer.current_tree() {
+                let caption = tree
+                    .label
+                    .as_ref()
+                    .map(|label| label.as_str())
+                    .unwrap_or("Selected tree");
+                ui.label(format!("Viewing: {caption} ({} leaves)", tree.leaf_count()));
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.draw_tree_canvas(ui);
+                    });
             }
 
             if let Some(message) = &self.export_feedback {

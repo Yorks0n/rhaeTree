@@ -1,6 +1,14 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use super::{NodeId, Tree, TreeNode};
+
+static NEXT_VIEWER_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_revision() -> u64 {
+    NEXT_VIEWER_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextSearchType {
@@ -21,11 +29,13 @@ pub enum SelectionMode {
 
 #[derive(Debug, Clone)]
 pub struct TreeViewer {
-    trees: Vec<Tree>,
-    original_trees: Vec<Tree>,       // Store original trees for rerooting
-    rooted_trees: Vec<Option<Tree>>, // Store rerooted versions
-    unordered_trees: Vec<Option<Tree>>, // Store trees before ordering
+    trees: Vec<Arc<Tree>>,
+    original_trees: Vec<Arc<Tree>>,          // Store original trees for rerooting
+    rooted_trees: Vec<Option<Arc<Tree>>>,    // Store rerooted versions
+    unordered_trees: Vec<Option<Arc<Tree>>>, // Store trees before ordering
     current_tree_index: usize,
+    tree_revision: u64,
+    selection_revision: u64,
     selected_nodes: HashSet<NodeId>,
     selected_tips: HashSet<NodeId>,
     selected_branch: Option<NodeId>,
@@ -37,7 +47,7 @@ pub struct TreeViewer {
 #[derive(Clone)]
 pub struct TreeSnapshot {
     index: usize,
-    tree: Tree,
+    tree: Arc<Tree>,
 }
 
 impl TreeSnapshot {
@@ -45,8 +55,9 @@ impl TreeSnapshot {
         if self.index != index {
             return;
         }
-        self.tree.internal_label_mode = tree.internal_label_mode;
-        for node in &mut self.tree.nodes {
+        let target = Arc::make_mut(&mut self.tree);
+        target.internal_label_mode = tree.internal_label_mode;
+        for node in &mut target.nodes {
             if let Some(source) = tree.node(node.id) {
                 node.label = source.label.clone();
                 node.attributes = source.attributes.clone();
@@ -64,6 +75,8 @@ impl TreeViewer {
             rooted_trees: Vec::new(),
             unordered_trees: Vec::new(),
             current_tree_index: 0,
+            tree_revision: next_revision(),
+            selection_revision: next_revision(),
             selected_nodes: HashSet::new(),
             selected_tips: HashSet::new(),
             selected_branch: None,
@@ -73,60 +86,110 @@ impl TreeViewer {
         }
     }
 
+    fn bump_tree_revision(&mut self) {
+        self.tree_revision = next_revision();
+    }
+
+    fn bump_selection_revision(&mut self) {
+        self.selection_revision = next_revision();
+    }
+
+    pub fn tree_revision(&self) -> u64 {
+        self.tree_revision
+    }
+
+    pub fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
     pub fn set_trees(&mut self, trees: Vec<Tree>) {
-        self.original_trees = trees.clone();
-        self.rooted_trees = vec![None; trees.len()];
-        self.unordered_trees = vec![None; trees.len()];
-        self.trees = trees;
+        let shared: Vec<Arc<Tree>> = trees.into_iter().map(Arc::new).collect();
+        self.original_trees = shared.clone();
+        self.rooted_trees = vec![None; shared.len()];
+        self.unordered_trees = vec![None; shared.len()];
+        self.trees = shared;
         self.current_tree_index = 0;
+        self.bump_tree_revision();
         self.clear_selection();
     }
 
-    pub fn trees(&self) -> &[Tree] {
+    pub fn trees(&self) -> &[Arc<Tree>] {
         &self.trees
     }
 
     pub fn current_tree(&self) -> Option<&Tree> {
-        self.trees.get(self.current_tree_index)
+        self.trees.get(self.current_tree_index).map(Arc::as_ref)
+    }
+
+    pub fn current_tree_arc(&self) -> Option<Arc<Tree>> {
+        self.trees.get(self.current_tree_index).cloned()
     }
 
     pub fn current_tree_mut(&mut self) -> Option<&mut Tree> {
-        self.trees.get_mut(self.current_tree_index)
+        if self.current_tree_index < self.trees.len() {
+            self.bump_tree_revision();
+            self.trees.get_mut(self.current_tree_index).map(Arc::make_mut)
+        } else {
+            None
+        }
     }
 
     pub fn set_internal_label_mode(&mut self, mode: super::attributes::InternalLabelMode) {
         let index = self.current_tree_index;
-        for trees in [&mut self.trees, &mut self.original_trees] {
-            if let Some(tree) = trees.get_mut(index) {
-                tree.internal_label_mode = mode;
+        let same_as_original = self
+            .trees
+            .get(index)
+            .zip(self.original_trees.get(index))
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+
+        if let Some(tree) = self.trees.get_mut(index) {
+            Arc::make_mut(tree).internal_label_mode = mode;
+        }
+        if same_as_original {
+            if let Some(updated) = self.trees.get(index).cloned() {
+                self.original_trees[index] = updated;
             }
+        } else if let Some(tree) = self.original_trees.get_mut(index) {
+            Arc::make_mut(tree).internal_label_mode = mode;
         }
         for trees in [&mut self.rooted_trees, &mut self.unordered_trees] {
             if let Some(Some(tree)) = trees.get_mut(index) {
-                tree.internal_label_mode = mode;
+                Arc::make_mut(tree).internal_label_mode = mode;
             }
         }
+        self.bump_tree_revision();
     }
 
     pub fn set_node_attribute(&mut self, node_id: NodeId, key: &str, value: &str) {
         let index = self.current_tree_index;
-        for trees in [&mut self.trees, &mut self.original_trees] {
-            if let Some(node) = trees
-                .get_mut(index)
-                .and_then(|tree| tree.nodes.get_mut(node_id))
-            {
+        let same_as_original = self
+            .trees
+            .get(index)
+            .zip(self.original_trees.get(index))
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+
+        if let Some(tree) = self.trees.get_mut(index) {
+            if let Some(node) = Arc::make_mut(tree).nodes.get_mut(node_id) {
+                node.set_attribute(key.to_string(), value.to_string());
+            }
+        }
+        if same_as_original {
+            if let Some(updated) = self.trees.get(index).cloned() {
+                self.original_trees[index] = updated;
+            }
+        } else if let Some(tree) = self.original_trees.get_mut(index) {
+            if let Some(node) = Arc::make_mut(tree).nodes.get_mut(node_id) {
                 node.set_attribute(key.to_string(), value.to_string());
             }
         }
         for trees in [&mut self.rooted_trees, &mut self.unordered_trees] {
-            if let Some(node) = trees
-                .get_mut(index)
-                .and_then(Option::as_mut)
-                .and_then(|tree| tree.nodes.get_mut(node_id))
-            {
-                node.set_attribute(key.to_string(), value.to_string());
+            if let Some(Some(tree)) = trees.get_mut(index) {
+                if let Some(node) = Arc::make_mut(tree).nodes.get_mut(node_id) {
+                    node.set_attribute(key.to_string(), value.to_string());
+                }
             }
         }
+        self.bump_tree_revision();
     }
 
     pub fn current_tree_index(&self) -> usize {
@@ -139,13 +202,16 @@ impl TreeViewer {
 
     pub fn show_tree(&mut self, index: usize) {
         if index < self.trees.len() {
-            self.current_tree_index = index;
+            if self.current_tree_index != index {
+                self.current_tree_index = index;
+                self.bump_tree_revision();
+            }
             self.clear_selection();
         }
     }
 
     pub fn snapshot_current_tree(&self) -> Option<TreeSnapshot> {
-        self.current_tree().cloned().map(|tree| TreeSnapshot {
+        self.current_tree_arc().map(|tree| TreeSnapshot {
             index: self.current_tree_index,
             tree,
         })
@@ -154,13 +220,15 @@ impl TreeViewer {
     pub fn restore_snapshot(&mut self, snapshot: TreeSnapshot) {
         if snapshot.index < self.trees.len() {
             self.trees[snapshot.index] = snapshot.tree;
+            self.bump_tree_revision();
             self.show_tree(snapshot.index);
         }
     }
 
     pub fn show_next_tree(&mut self) {
-        if self.current_tree_index < self.trees.len() - 1 {
+        if self.current_tree_index + 1 < self.trees.len() {
             self.current_tree_index += 1;
+            self.bump_tree_revision();
             self.clear_selection();
         }
     }
@@ -168,6 +236,7 @@ impl TreeViewer {
     pub fn show_previous_tree(&mut self) {
         if self.current_tree_index > 0 {
             self.current_tree_index -= 1;
+            self.bump_tree_revision();
             self.clear_selection();
         }
     }
@@ -185,9 +254,15 @@ impl TreeViewer {
     }
 
     pub fn clear_selection(&mut self) {
-        self.selected_nodes.clear();
-        self.selected_tips.clear();
-        self.selected_branch = None;
+        if !self.selected_nodes.is_empty()
+            || !self.selected_tips.is_empty()
+            || self.selected_branch.is_some()
+        {
+            self.selected_nodes.clear();
+            self.selected_tips.clear();
+            self.selected_branch = None;
+            self.bump_selection_revision();
+        }
     }
 
     pub fn selection_mode(&self) -> SelectionMode {
@@ -195,7 +270,10 @@ impl TreeViewer {
     }
 
     pub fn set_selection_mode(&mut self, mode: SelectionMode) {
-        self.selection_mode = mode;
+        if self.selection_mode != mode {
+            self.selection_mode = mode;
+            self.bump_selection_revision();
+        }
         // TODO: Convert selection between modes
     }
 
@@ -203,6 +281,7 @@ impl TreeViewer {
         self.clear_selection();
         self.selected_nodes.insert(node_id);
         self.selected_branch = Some(node_id);
+        self.bump_selection_revision();
     }
 
     pub fn select_clade_nodes(&mut self, node_id: NodeId) {
@@ -222,6 +301,7 @@ impl TreeViewer {
                 self.selected_nodes.insert(id);
             }
             self.selected_branch = Some(node_id);
+            self.bump_selection_revision();
         }
     }
 
@@ -243,6 +323,7 @@ impl TreeViewer {
                 self.selected_nodes.insert(id);
             }
         }
+        self.bump_selection_revision();
     }
 
     pub fn select_clade_tips(&mut self, node_id: NodeId) {
@@ -280,6 +361,7 @@ impl TreeViewer {
         {
             self.selected_branch = Some(node_id);
         }
+        self.bump_selection_revision();
     }
 
     pub fn select_taxa(
@@ -309,8 +391,11 @@ impl TreeViewer {
             }
 
             self.clear_selection();
-            for node_id in selected_ids {
-                self.selected_tips.insert(node_id);
+            if !selected_ids.is_empty() {
+                for node_id in selected_ids {
+                    self.selected_tips.insert(node_id);
+                }
+                self.bump_selection_revision();
             }
         }
     }
@@ -333,7 +418,7 @@ impl TreeViewer {
 
     pub fn reroot_at_branch(&mut self, node_id: NodeId) {
         // Get original tree for this index
-        if let Some(original_tree) = self.original_trees.get(self.current_tree_index).cloned() {
+        if let Some(original_tree) = self.original_trees.get(self.current_tree_index) {
             if node_id >= original_tree.nodes.len() {
                 return;
             }
@@ -347,17 +432,19 @@ impl TreeViewer {
 
             // Create a new tree with virtual root inserted
             let rooted_tree = Self::create_rooted_tree_with_virtual_root(
-                &original_tree,
+                original_tree,
                 node_id,
                 parent_id.unwrap(),
             );
 
             if let Some(rooted) = rooted_tree {
+                let shared = Arc::new(rooted);
                 // Store the rooted tree
-                self.rooted_trees[self.current_tree_index] = Some(rooted.clone());
-                self.trees[self.current_tree_index] = rooted;
+                self.rooted_trees[self.current_tree_index] = Some(Arc::clone(&shared));
+                self.trees[self.current_tree_index] = shared;
                 // Clear unordered tree state since tree structure changed
                 self.unordered_trees[self.current_tree_index] = None;
+                self.bump_tree_revision();
                 self.clear_selection();
             }
         }
@@ -369,14 +456,15 @@ impl TreeViewer {
     }
 
     pub fn midpoint_root(&mut self) {
-        if let Some(tree) = self.trees.get_mut(self.current_tree_index) {
-            let adjacency = Self::build_adjacency(tree);
+        let mut changed = false;
+        if let Some(tree_arc) = self.trees.get_mut(self.current_tree_index) {
+            let adjacency = Self::build_adjacency(tree_arc);
             if adjacency.is_empty() {
                 return;
             }
 
-            let edge_lengths = Self::collect_edge_lengths(tree);
-            let start = tree
+            let edge_lengths = Self::collect_edge_lengths(tree_arc);
+            let start = tree_arc
                 .nodes
                 .iter()
                 .find(|node| node.is_leaf())
@@ -409,12 +497,17 @@ impl TreeViewer {
                 }
             }
 
-            if tree.nodes.get(new_root).is_some() {
+            if tree_arc.nodes.get(new_root).is_some() {
+                let tree = Arc::make_mut(tree_arc);
                 Self::reroot_tree(tree, new_root, &adjacency, &edge_lengths);
-                // Clear unordered tree state since tree structure changed
-                self.unordered_trees[self.current_tree_index] = None;
-                self.clear_selection();
+                changed = true;
             }
+        }
+        if changed {
+            // Clear unordered tree state since tree structure changed
+            self.unordered_trees[self.current_tree_index] = None;
+            self.bump_tree_revision();
+            self.clear_selection();
         }
     }
 
@@ -724,7 +817,7 @@ impl TreeViewer {
     /// Apply node ordering to the current tree
     /// If `increasing` is true, smaller clades come first; otherwise larger clades come first
     pub fn apply_node_ordering(&mut self, increasing: bool) {
-        // Save current tree before ordering if not already saved
+        // Save current tree before ordering if not already saved (O(1) Arc clone)
         if self
             .unordered_trees
             .get(self.current_tree_index)
@@ -739,15 +832,20 @@ impl TreeViewer {
 
         // Apply ordering
         if let Some(tree) = self.trees.get_mut(self.current_tree_index) {
-            tree.order_nodes(increasing);
+            Arc::make_mut(tree).order_nodes(increasing);
+            self.bump_tree_revision();
         }
     }
 
     /// Restore tree to unordered state
     pub fn restore_unordered_tree(&mut self) {
-        if let Some(Some(unordered)) = self.unordered_trees.get(self.current_tree_index).cloned() {
+        if let Some(unordered) = self
+            .unordered_trees
+            .get_mut(self.current_tree_index)
+            .and_then(Option::take)
+        {
             self.trees[self.current_tree_index] = unordered;
-            self.unordered_trees[self.current_tree_index] = None;
+            self.bump_tree_revision();
         }
     }
 }

@@ -53,8 +53,6 @@ pub struct Tree {
     pub newick: String,
     pub root: Option<NodeId>,
     pub nodes: Vec<TreeNode>,
-    pub attributes: HashMap<String, String>,
-    pub phylo: PhyloTree,
     pub internal_label_mode: attributes::InternalLabelMode,
 }
 
@@ -69,8 +67,6 @@ impl Tree {
             newick,
             root,
             nodes,
-            attributes: HashMap::new(),
-            phylo,
             internal_label_mode: attributes::InternalLabelMode::Auto,
         }
     }

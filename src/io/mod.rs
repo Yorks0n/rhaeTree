@@ -290,7 +290,11 @@ fn parse_rtr_settings_block(raw: &str) -> BTreeMap<String, String> {
     settings
 }
 
-pub fn save_rtr(path: &Path, trees: &[Tree], settings: &BTreeMap<String, String>) -> Result<()> {
+pub fn save_rtr<T: std::borrow::Borrow<Tree>>(
+    path: &Path,
+    trees: &[T],
+    settings: &BTreeMap<String, String>,
+) -> Result<()> {
     if trees.is_empty() {
         bail!("no trees to export");
     }
@@ -298,7 +302,7 @@ pub fn save_rtr(path: &Path, trees: &[Tree], settings: &BTreeMap<String, String>
     let mut out = String::new();
     out.push_str("#NEXUS\n");
 
-    let taxa = taxa_labels_from_tree(&trees[0]);
+    let taxa = taxa_labels_from_tree(trees[0].borrow());
     out.push_str("begin taxa;\n");
     out.push_str(&format!("\tdimensions ntax={};\n", taxa.len()));
     out.push_str("\ttaxlabels\n");
@@ -311,7 +315,8 @@ pub fn save_rtr(path: &Path, trees: &[Tree], settings: &BTreeMap<String, String>
     out.push_str("end;\n\n");
 
     out.push_str("begin trees;\n");
-    for (i, tree) in trees.iter().enumerate() {
+    for (i, tree_ref) in trees.iter().enumerate() {
+        let tree = tree_ref.borrow();
         let tree_name = tree
             .label
             .clone()
@@ -327,7 +332,8 @@ pub fn save_rtr(path: &Path, trees: &[Tree], settings: &BTreeMap<String, String>
 
     out.push_str("begin rhaetree;\n");
     out.push_str("\tset rtr.version=\"1\";\n");
-    for (index, tree) in trees.iter().enumerate() {
+    for (index, tree_ref) in trees.iter().enumerate() {
+        let tree = tree_ref.borrow();
         out.push_str(&format!(
             "\tset tree.{index}.internalLabels=\"{}\";\n",
             tree.internal_label_mode.key()
@@ -349,14 +355,16 @@ fn serialize_tree_newick(tree: &Tree) -> Result<String> {
         bail!("tree #{} has an invalid root node", tree.id + 1);
     }
 
-    let mut state = vec![0u8; tree.nodes.len()];
+    let mut state = VisitTracker::Dense(vec![0u8; tree.nodes.len()]);
     let mut out = String::with_capacity(tree.newick.len().max(tree.nodes.len() * 8));
-    append_newick_node(tree, root, &mut state, &mut out, true)?;
-    if state.iter().any(|visit| *visit != 2) {
-        bail!(
-            "tree #{} contains nodes unreachable from its root",
-            tree.id + 1
-        );
+    append_newick_subtree(tree, root, &mut state, &mut out, true)?;
+    if let VisitTracker::Dense(ref visits) = state {
+        if visits.iter().any(|visit| *visit != 2) {
+            bail!(
+                "tree #{} contains nodes unreachable from its root",
+                tree.id + 1
+            );
+        }
     }
     out.push(';');
     Ok(out)
@@ -370,15 +378,15 @@ pub(crate) fn serialize_subtree_nexus(tree: &Tree, root: NodeId) -> Result<Strin
         );
     };
 
-    let mut state = vec![0u8; tree.nodes.len()];
-    let mut out = String::with_capacity(tree.nodes.len() * 8);
+    let mut state = VisitTracker::Sparse(std::collections::HashMap::new());
+    let mut out = String::with_capacity(128);
     out.push_str("#NEXUS\n\nBEGIN TREES;\n\tTREE subtree = [&R] ");
     // Keep a selected tip's branch length on an edge in a parenthesized tree.
     let single_tip = node.is_leaf();
     if single_tip {
         out.push('(');
     }
-    append_newick_node(tree, root, &mut state, &mut out, false)?;
+    append_newick_subtree(tree, root, &mut state, &mut out, false)?;
     if single_tip {
         out.push(')');
     }
@@ -386,60 +394,103 @@ pub(crate) fn serialize_subtree_nexus(tree: &Tree, root: NodeId) -> Result<Strin
     Ok(out)
 }
 
-fn append_newick_node(
+enum VisitTracker {
+    Dense(Vec<u8>),
+    Sparse(std::collections::HashMap<NodeId, u8>),
+}
+
+impl VisitTracker {
+    fn get(&self, id: NodeId) -> u8 {
+        match self {
+            Self::Dense(v) => v[id],
+            Self::Sparse(m) => m.get(&id).copied().unwrap_or(0),
+        }
+    }
+
+    fn set(&mut self, id: NodeId, val: u8) {
+        match self {
+            Self::Dense(v) => v[id] = val,
+            Self::Sparse(m) => {
+                m.insert(id, val);
+            }
+        }
+    }
+}
+
+fn append_newick_subtree(
     tree: &Tree,
-    node_id: NodeId,
-    state: &mut [u8],
+    root_id: NodeId,
+    state: &mut VisitTracker,
     out: &mut String,
     include_serialized_node_ids: bool,
 ) -> Result<()> {
-    let Some(node) = tree.nodes.get(node_id) else {
-        bail!("tree #{} references missing node {node_id}", tree.id + 1);
-    };
-    match state[node_id] {
-        1 => bail!("tree #{} contains a cycle at node {node_id}", tree.id + 1),
-        2 => bail!(
-            "tree #{} references node {node_id} more than once",
-            tree.id + 1
-        ),
-        _ => {}
+    // Explicit stack avoids stack overflows on deep comb/caterpillar trees.
+    enum Frame {
+        Enter(NodeId),
+        Comma,
+        Exit(NodeId, bool),
     }
-    state[node_id] = 1;
 
-    if !node.children.is_empty() {
-        out.push('(');
-        for (index, child_id) in node.children.iter().copied().enumerate() {
-            if index > 0 {
-                out.push(',');
+    let mut stack = vec![Frame::Enter(root_id)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Comma => out.push(','),
+            Frame::Enter(node_id) => {
+                let Some(node) = tree.nodes.get(node_id) else {
+                    bail!("tree #{} references missing node {node_id}", tree.id + 1);
+                };
+                match state.get(node_id) {
+                    1 => bail!("tree #{} contains a cycle at node {node_id}", tree.id + 1),
+                    2 => bail!(
+                        "tree #{} references node {node_id} more than once",
+                        tree.id + 1
+                    ),
+                    _ => {}
+                }
+                state.set(node_id, 1);
+
+                let has_children = !node.children.is_empty();
+                stack.push(Frame::Exit(node_id, has_children));
+                if has_children {
+                    out.push('(');
+                    for (index, &child_id) in node.children.iter().enumerate().rev() {
+                        stack.push(Frame::Enter(child_id));
+                        if index > 0 {
+                            stack.push(Frame::Comma);
+                        }
+                    }
+                }
             }
-            append_newick_node(tree, child_id, state, out, include_serialized_node_ids)?;
-        }
-        out.push(')');
-    }
-
-    if let Some(name) = node.name.as_deref() {
-        if node.name_quoted {
-            out.push('"');
-            out.push_str(&name.replace('"', "\"\""));
-            out.push('"');
-        } else {
-            out.push_str(&quote_newick_name(name));
-        }
-    }
-    append_node_annotations(node, out, include_serialized_node_ids);
-    if node.parent.is_some() {
-        if let Some(length) = node.length {
-            if !length.is_finite() {
-                bail!(
-                    "tree #{} node {node_id} has a non-finite branch length",
-                    tree.id + 1
-                );
+            Frame::Exit(node_id, has_children) => {
+                if has_children {
+                    out.push(')');
+                }
+                let node = &tree.nodes[node_id];
+                if let Some(name) = node.name.as_deref() {
+                    if node.name_quoted {
+                        out.push('"');
+                        out.push_str(&name.replace('"', "\"\""));
+                        out.push('"');
+                    } else {
+                        out.push_str(&quote_newick_name(name));
+                    }
+                }
+                append_node_annotations(node, out, include_serialized_node_ids);
+                if node.parent.is_some() {
+                    if let Some(length) = node.length {
+                        if !length.is_finite() {
+                            bail!(
+                                "tree #{} node {node_id} has a non-finite branch length",
+                                tree.id + 1
+                            );
+                        }
+                        write!(out, ":{length}").expect("writing to String cannot fail");
+                    }
+                }
+                state.set(node_id, 2);
             }
-            write!(out, ":{length}").expect("writing to String cannot fail");
         }
     }
-
-    state[node_id] = 2;
     Ok(())
 }
 
@@ -941,7 +992,7 @@ mod tests {
         assert_eq!(tree.newick, "(A:0.1,B:0.2);");
         assert_eq!(tree.leaf_count(), 2);
         assert!(tree.root.is_some());
-        assert_eq!(tree.phylo.size(), tree.nodes.len());
+        assert_eq!(tree.nodes.len(), 3);
     }
 
     #[test]

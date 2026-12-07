@@ -184,8 +184,8 @@ fn submit_tile(app: &mut FigTreeGui) {
     app.next_job_id += 1;
     assert_eq!(
         app.render_worker.try_send(RenderJob {
-            base: empty_scene(),
-            decor: empty_scene(),
+            base: Some(empty_scene()),
+            decor: Some(empty_scene()),
             ppp: 1.0,
             scale: 1.0,
             job_id,
@@ -236,4 +236,45 @@ fn invalidation_discards_results_for_the_previous_tree_state() {
     assert!(app.texture_raster_size.is_none());
     assert!(app.texture_viewport_origin.is_none());
     assert!(app.full_canvas_preview.is_none());
+}
+
+#[test]
+fn decor_only_change_preserves_base_texture_handle() {
+    let (context, mut app) = app();
+    app.tree_viewer.zoom = 1.0;
+    app.tree_viewer.vertical_expansion = 1.0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        draw(&context, &mut app, 0.0);
+        if app.base_tree_texture.is_some()
+            && app.decor_tree_texture.is_some()
+            && !app.render_worker.is_busy()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "initial render timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let base_id_before = app.base_tree_texture.as_ref().unwrap().id();
+    let decor_id_before = app.decor_tree_texture.as_ref().unwrap().id();
+    app.tree_painter.label_color = egui::Color32::from_rgb(200, 30, 30);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        draw(&context, &mut app, 0.0);
+        if app.decor_tree_texture.as_ref().unwrap().id() != decor_id_before
+            && !app.render_worker.is_busy()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "decor-only rerender timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        app.base_tree_texture.as_ref().unwrap().id(),
+        base_id_before,
+        "decor-only edit should not re-rasterize or replace the base layer texture"
+    );
 }

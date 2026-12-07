@@ -1,5 +1,12 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static NEXT_PAINTER_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_painter_revision() -> u64 {
+    NEXT_PAINTER_REVISION.fetch_add(1, AtomicOrdering::Relaxed)
+}
 
 use eframe::egui::{self, Color32, FontFamily, Stroke};
 
@@ -192,6 +199,11 @@ pub struct TreePainter {
     tip_shape_color_overrides: HashMap<NodeId, Color32>,
     node_shape_color_overrides: HashMap<NodeId, Color32>,
     highlighted_clades: HashMap<NodeId, Color32>,
+    branch_color_overrides_rev: u64,
+    tip_label_color_overrides_rev: u64,
+    tip_shape_color_overrides_rev: u64,
+    node_shape_color_overrides_rev: u64,
+    highlighted_clades_rev: u64,
 }
 
 impl Default for TreePainter {
@@ -262,6 +274,11 @@ impl Default for TreePainter {
             tip_shape_color_overrides: HashMap::new(),
             node_shape_color_overrides: HashMap::new(),
             highlighted_clades: HashMap::new(),
+            branch_color_overrides_rev: next_painter_revision(),
+            tip_label_color_overrides_rev: next_painter_revision(),
+            tip_shape_color_overrides_rev: next_painter_revision(),
+            node_shape_color_overrides_rev: next_painter_revision(),
+            highlighted_clades_rev: next_painter_revision(),
         }
     }
 }
@@ -423,6 +440,11 @@ impl TreePainter {
 
     pub fn set_branch_color(&mut self, node_id: NodeId, color: Color32) {
         self.branch_color_overrides.insert(node_id, color);
+        self.branch_color_overrides_rev = next_painter_revision();
+    }
+
+    pub fn branch_color_overrides_revision(&self) -> u64 {
+        self.branch_color_overrides_rev
     }
 
     pub fn set_node_bar_field(&mut self, field: Option<String>) {
@@ -459,6 +481,11 @@ impl TreePainter {
 
     pub fn set_tip_label_color(&mut self, node_id: NodeId, color: Color32) {
         self.tip_label_color_overrides.insert(node_id, color);
+        self.tip_label_color_overrides_rev = next_painter_revision();
+    }
+
+    pub fn tip_label_color_overrides_revision(&self) -> u64 {
+        self.tip_label_color_overrides_rev
     }
 
     pub fn tip_label_color_override(&self, node_id: NodeId) -> Option<Color32> {
@@ -471,6 +498,11 @@ impl TreePainter {
 
     pub fn set_tip_shape_color(&mut self, node_id: NodeId, color: Color32) {
         self.tip_shape_color_overrides.insert(node_id, color);
+        self.tip_shape_color_overrides_rev = next_painter_revision();
+    }
+
+    pub fn tip_shape_color_overrides_revision(&self) -> u64 {
+        self.tip_shape_color_overrides_rev
     }
 
     pub fn tip_shape_color_override(&self, node_id: NodeId) -> Option<Color32> {
@@ -483,6 +515,11 @@ impl TreePainter {
 
     pub fn set_node_shape_color(&mut self, node_id: NodeId, color: Color32) {
         self.node_shape_color_overrides.insert(node_id, color);
+        self.node_shape_color_overrides_rev = next_painter_revision();
+    }
+
+    pub fn node_shape_color_overrides_revision(&self) -> u64 {
+        self.node_shape_color_overrides_rev
     }
 
     pub fn node_shape_color_override(&self, node_id: NodeId) -> Option<Color32> {
@@ -494,18 +531,38 @@ impl TreePainter {
     }
 
     pub fn clear_color_overrides(&mut self) {
-        self.branch_color_overrides.clear();
-        self.tip_label_color_overrides.clear();
-        self.tip_shape_color_overrides.clear();
-        self.node_shape_color_overrides.clear();
+        if !self.branch_color_overrides.is_empty() {
+            self.branch_color_overrides.clear();
+            self.branch_color_overrides_rev = next_painter_revision();
+        }
+        if !self.tip_label_color_overrides.is_empty() {
+            self.tip_label_color_overrides.clear();
+            self.tip_label_color_overrides_rev = next_painter_revision();
+        }
+        if !self.tip_shape_color_overrides.is_empty() {
+            self.tip_shape_color_overrides.clear();
+            self.tip_shape_color_overrides_rev = next_painter_revision();
+        }
+        if !self.node_shape_color_overrides.is_empty() {
+            self.node_shape_color_overrides.clear();
+            self.node_shape_color_overrides_rev = next_painter_revision();
+        }
     }
 
     pub fn add_highlighted_clade(&mut self, node_id: NodeId, color: Color32) {
         self.highlighted_clades.insert(node_id, color);
+        self.highlighted_clades_rev = next_painter_revision();
     }
 
     pub fn clear_highlighted_clades(&mut self) {
-        self.highlighted_clades.clear();
+        if !self.highlighted_clades.is_empty() {
+            self.highlighted_clades.clear();
+            self.highlighted_clades_rev = next_painter_revision();
+        }
+    }
+
+    pub fn highlighted_clades_revision(&self) -> u64 {
+        self.highlighted_clades_rev
     }
 
     pub fn highlighted_clades(&self) -> &HashMap<NodeId, Color32> {

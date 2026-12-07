@@ -110,26 +110,51 @@ pub fn build_tree_scene(
     selection_mode: Option<SelectionMode>,
     layer: SceneLayer,
 ) -> TreeSceneGraph {
-    let to_screen = painter.create_to_screen_transform(tree, layout, transform_inner);
-    let to_local = |p: Pos2| Pos2::new(p.x - rect.left(), p.y - rect.top());
-    let mut primitives = Vec::new();
     let include_base = layer.include_base();
     let include_decor = layer.include_decor();
     let include_interaction = layer.include_interaction();
-    let branch_colors = painter
-        .branch_colour_mapping
-        .resolve(tree, AttributeScope::All);
-    let tip_label_colors = painter
-        .tip_label_colour_mapping
-        .resolve(tree, AttributeScope::Tips);
-    let tip_shape_colors = painter
-        .tip_shape_colour_mapping
-        .resolve(tree, AttributeScope::Tips);
-    let node_shape_colors = painter
-        .node_shape_colour_mapping
-        .resolve(tree, AttributeScope::Internal);
+    if layer == SceneLayer::Interaction && selected_nodes.is_empty() && selected_tips.is_empty() {
+        return TreeSceneGraph {
+            size: rect.size(),
+            primitives: Vec::new(),
+            tip_label_hits: Vec::new(),
+        };
+    }
+    let to_screen = painter.create_to_screen_transform(tree, layout, transform_inner);
+    let to_local = |p: Pos2| Pos2::new(p.x - rect.left(), p.y - rect.top());
+    let mut primitives = Vec::new();
+    let branch_colors = if include_base {
+        painter
+            .branch_colour_mapping
+            .resolve(tree, AttributeScope::All)
+    } else {
+        Vec::new()
+    };
+    let tip_label_colors = if include_decor && painter.show_tip_labels {
+        painter
+            .tip_label_colour_mapping
+            .resolve(tree, AttributeScope::Tips)
+    } else {
+        Vec::new()
+    };
+    let tip_shape_colors = if include_decor && painter.show_tip_shapes {
+        painter
+            .tip_shape_colour_mapping
+            .resolve(tree, AttributeScope::Tips)
+    } else {
+        Vec::new()
+    };
+    let node_shape_colors = if include_decor && painter.show_node_shapes {
+        painter
+            .node_shape_colour_mapping
+            .resolve(tree, AttributeScope::Internal)
+    } else {
+        Vec::new()
+    };
     let circular_arcs_by_child: Vec<Option<&crate::tree::layout::ArcSegment>> =
-        if matches!(layout.layout_type, TreeLayoutType::Circular) {
+        if (include_base || include_interaction)
+            && matches!(layout.layout_type, TreeLayoutType::Circular)
+        {
             let mut by_child = vec![None; tree.nodes.len()];
             for arc in &layout.arc_segments {
                 if let Some(slot) = by_child.get_mut(arc.child) {
@@ -212,28 +237,113 @@ pub fn build_tree_scene(
     let highlight_width =
         (painter.branch_highlight_stroke.width * stroke_scale).max(branch_width * 1.8);
 
-    if matches!(layout.layout_type, TreeLayoutType::Circular) && !layout.arc_segments.is_empty() {
-        for (parent, child) in &layout.edges {
-            let is_selected = selected_nodes.contains(child)
-                && !matches!(selection_mode, Some(SelectionMode::Taxa));
-            let base_color = painter
-                .branch_color_override(*child)
-                .or_else(|| TreePainter::annotation_color(&tree.nodes[*child]))
-                .unwrap_or_else(|| mapped_color(&branch_colors, *child, branch_color));
-            if let Some(arc) = circular_arcs_by_child
-                .get(*child)
-                .and_then(|arc| *arc)
-                .filter(|arc| arc.parent == *parent)
-            {
-                if include_interaction && is_selected {
-                    primitives.push(ScenePrimitive::StrokeCircularBranch {
-                        child: to_local(to_screen(layout.positions[*child])),
-                        center: to_local(to_screen(arc.center)),
-                        radius: (to_local(to_screen((arc.center.0 + arc.radius, arc.center.1)))
-                            - to_local(to_screen(arc.center)))
-                        .length(),
-                        start_angle: arc.start_angle,
-                        end_angle: arc.end_angle,
+    if include_base || (include_interaction && !selected_nodes.is_empty()) {
+        if matches!(layout.layout_type, TreeLayoutType::Circular) && !layout.arc_segments.is_empty()
+        {
+            for (parent, child) in &layout.edges {
+                let is_selected = include_interaction
+                    && selected_nodes.contains(child)
+                    && !matches!(selection_mode, Some(SelectionMode::Taxa));
+                if !include_base && !is_selected {
+                    continue;
+                }
+                let base_color = if include_base {
+                    painter
+                        .branch_color_override(*child)
+                        .or_else(|| TreePainter::annotation_color(&tree.nodes[*child]))
+                        .unwrap_or_else(|| mapped_color(&branch_colors, *child, branch_color))
+                } else {
+                    branch_color
+                };
+                if let Some(arc) = circular_arcs_by_child
+                    .get(*child)
+                    .and_then(|arc| *arc)
+                    .filter(|arc| arc.parent == *parent)
+                {
+                    if is_selected {
+                        primitives.push(ScenePrimitive::StrokeCircularBranch {
+                            child: to_local(to_screen(layout.positions[*child])),
+                            center: to_local(to_screen(arc.center)),
+                            radius: (to_local(to_screen((arc.center.0 + arc.radius, arc.center.1)))
+                                - to_local(to_screen(arc.center)))
+                            .length(),
+                            start_angle: arc.start_angle,
+                            end_angle: arc.end_angle,
+                            style: StrokeStyle {
+                                width: highlight_width,
+                                color: selected_branch_color,
+                                dash: None,
+                            },
+                        });
+                    }
+                    if include_base {
+                        primitives.push(ScenePrimitive::StrokeCircularBranch {
+                            child: to_local(to_screen(layout.positions[*child])),
+                            center: to_local(to_screen(arc.center)),
+                            radius: (to_local(to_screen((arc.center.0 + arc.radius, arc.center.1)))
+                                - to_local(to_screen(arc.center)))
+                            .length(),
+                            start_angle: arc.start_angle,
+                            end_angle: arc.end_angle,
+                            style: StrokeStyle {
+                                width: branch_width,
+                                color: base_color,
+                                dash: None,
+                            },
+                        });
+                    }
+                } else {
+                    if is_selected {
+                        primitives.push(ScenePrimitive::StrokeLine {
+                            from: to_local(to_screen(layout.positions[*parent])),
+                            to: to_local(to_screen(layout.positions[*child])),
+                            style: StrokeStyle {
+                                width: highlight_width,
+                                color: selected_branch_color,
+                                dash: None,
+                            },
+                        });
+                    }
+                    if include_base {
+                        primitives.push(ScenePrimitive::StrokeLine {
+                            from: to_local(to_screen(layout.positions[*parent])),
+                            to: to_local(to_screen(layout.positions[*child])),
+                            style: StrokeStyle {
+                                width: branch_width,
+                                color: base_color,
+                                dash: None,
+                            },
+                        });
+                    }
+                }
+            }
+        } else if !layout.continuous_branches.is_empty() {
+            for branch in &layout.continuous_branches {
+                let is_selected = include_interaction
+                    && selected_nodes.contains(&branch.child)
+                    && !matches!(selection_mode, Some(SelectionMode::Taxa));
+                if !include_base && !is_selected {
+                    continue;
+                }
+                let points: Vec<Pos2> = branch
+                    .points
+                    .iter()
+                    .map(|&p| to_local(to_screen(p)))
+                    .collect();
+                if is_selected {
+                    if !include_base {
+                        primitives.push(ScenePrimitive::StrokePolyline {
+                            points,
+                            style: StrokeStyle {
+                                width: highlight_width,
+                                color: selected_branch_color,
+                                dash: None,
+                            },
+                        });
+                        continue;
+                    }
+                    primitives.push(ScenePrimitive::StrokePolyline {
+                        points: points.clone(),
                         style: StrokeStyle {
                             width: highlight_width,
                             color: selected_branch_color,
@@ -242,14 +352,14 @@ pub fn build_tree_scene(
                     });
                 }
                 if include_base {
-                    primitives.push(ScenePrimitive::StrokeCircularBranch {
-                        child: to_local(to_screen(layout.positions[*child])),
-                        center: to_local(to_screen(arc.center)),
-                        radius: (to_local(to_screen((arc.center.0 + arc.radius, arc.center.1)))
-                            - to_local(to_screen(arc.center)))
-                        .length(),
-                        start_angle: arc.start_angle,
-                        end_angle: arc.end_angle,
+                    let base_color = painter
+                        .branch_color_override(branch.child)
+                        .or_else(|| TreePainter::annotation_color(&tree.nodes[branch.child]))
+                        .unwrap_or_else(|| {
+                            mapped_color(&branch_colors, branch.child, branch_color)
+                        });
+                    primitives.push(ScenePrimitive::StrokePolyline {
+                        points,
                         style: StrokeStyle {
                             width: branch_width,
                             color: base_color,
@@ -257,8 +367,16 @@ pub fn build_tree_scene(
                         },
                     });
                 }
-            } else {
-                if include_interaction && is_selected {
+            }
+        } else {
+            for (parent, child) in &layout.edges {
+                let is_selected = include_interaction
+                    && selected_nodes.contains(child)
+                    && !matches!(selection_mode, Some(SelectionMode::Taxa));
+                if !include_base && !is_selected {
+                    continue;
+                }
+                if is_selected {
                     primitives.push(ScenePrimitive::StrokeLine {
                         from: to_local(to_screen(layout.positions[*parent])),
                         to: to_local(to_screen(layout.positions[*child])),
@@ -270,6 +388,10 @@ pub fn build_tree_scene(
                     });
                 }
                 if include_base {
+                    let base_color = painter
+                        .branch_color_override(*child)
+                        .or_else(|| TreePainter::annotation_color(&tree.nodes[*child]))
+                        .unwrap_or_else(|| mapped_color(&branch_colors, *child, branch_color));
                     primitives.push(ScenePrimitive::StrokeLine {
                         from: to_local(to_screen(layout.positions[*parent])),
                         to: to_local(to_screen(layout.positions[*child])),
@@ -280,71 +402,6 @@ pub fn build_tree_scene(
                         },
                     });
                 }
-            }
-        }
-    } else if !layout.continuous_branches.is_empty() {
-        for branch in &layout.continuous_branches {
-            let is_selected = selected_nodes.contains(&branch.child)
-                && !matches!(selection_mode, Some(SelectionMode::Taxa));
-            let base_color = painter
-                .branch_color_override(branch.child)
-                .or_else(|| TreePainter::annotation_color(&tree.nodes[branch.child]))
-                .unwrap_or_else(|| mapped_color(&branch_colors, branch.child, branch_color));
-            let points: Vec<Pos2> = branch
-                .points
-                .iter()
-                .map(|&p| to_local(to_screen(p)))
-                .collect();
-            if include_interaction && is_selected {
-                primitives.push(ScenePrimitive::StrokePolyline {
-                    points: points.clone(),
-                    style: StrokeStyle {
-                        width: highlight_width,
-                        color: selected_branch_color,
-                        dash: None,
-                    },
-                });
-            }
-            if include_base {
-                primitives.push(ScenePrimitive::StrokePolyline {
-                    points,
-                    style: StrokeStyle {
-                        width: branch_width,
-                        color: base_color,
-                        dash: None,
-                    },
-                });
-            }
-        }
-    } else {
-        for (parent, child) in &layout.edges {
-            let is_selected = selected_nodes.contains(child)
-                && !matches!(selection_mode, Some(SelectionMode::Taxa));
-            let base_color = painter
-                .branch_color_override(*child)
-                .or_else(|| TreePainter::annotation_color(&tree.nodes[*child]))
-                .unwrap_or_else(|| mapped_color(&branch_colors, *child, branch_color));
-            if include_interaction && is_selected {
-                primitives.push(ScenePrimitive::StrokeLine {
-                    from: to_local(to_screen(layout.positions[*parent])),
-                    to: to_local(to_screen(layout.positions[*child])),
-                    style: StrokeStyle {
-                        width: highlight_width,
-                        color: selected_branch_color,
-                        dash: None,
-                    },
-                });
-            }
-            if include_base {
-                primitives.push(ScenePrimitive::StrokeLine {
-                    from: to_local(to_screen(layout.positions[*parent])),
-                    to: to_local(to_screen(layout.positions[*child])),
-                    style: StrokeStyle {
-                        width: branch_width,
-                        color: base_color,
-                        dash: None,
-                    },
-                });
             }
         }
     }
@@ -449,12 +506,21 @@ pub fn build_tree_scene(
         }
     }
 
-    let tip_extensions = if painter.align_tip_labels {
+    if !include_decor && !include_interaction {
+        return TreeSceneGraph {
+            size: rect.size(),
+            primitives,
+            tip_label_hits: Vec::new(),
+        };
+    }
+
+    let need_tip_align = painter.align_tip_labels && (include_decor || !selected_tips.is_empty());
+    let tip_extensions = if need_tip_align {
         calculate_tip_extensions(tree)
     } else {
         HashMap::new()
     };
-    let circular_tip_align_data = if painter.align_tip_labels
+    let circular_tip_align_data = if need_tip_align
         && matches!(layout.layout_type, TreeLayoutType::Circular)
     {
         let center_world = layout
@@ -536,53 +602,77 @@ pub fn build_tree_scene(
         }
     }
 
-    let tip_value_range = if matches!(painter.tip_shape_size_mode, ShapeSizeMode::Attribute) {
+    let tip_value_range = if (include_decor || include_interaction)
+        && painter.show_tip_shapes
+        && matches!(painter.tip_shape_size_mode, ShapeSizeMode::Attribute)
+    {
         shape_value_range_for_nodes(tree, true, painter.tip_shape_size_attribute.as_deref())
     } else {
         None
     };
-    let node_value_range = if matches!(painter.node_shape_size_mode, ShapeSizeMode::Attribute) {
+    let node_value_range = if (include_decor || include_interaction)
+        && painter.show_node_shapes
+        && matches!(painter.node_shape_size_mode, ShapeSizeMode::Attribute)
+    {
         shape_value_range_for_nodes(tree, false, painter.node_shape_size_attribute.as_deref())
     } else {
         None
     };
 
     let mut tip_label_hits = Vec::new();
-    let branch_terminal_segments: HashMap<NodeId, ((f32, f32), (f32, f32))> = layout
-        .continuous_branches
-        .iter()
-        .filter_map(|branch| {
-            if branch.points.len() >= 2 {
-                let n = branch.points.len();
-                Some((branch.child, (branch.points[n - 2], branch.points[n - 1])))
-            } else {
-                None
-            }
-        })
-        .collect();
-    let branch_span_segments: HashMap<NodeId, ((f32, f32), (f32, f32))> = layout
-        .continuous_branches
-        .iter()
-        .filter_map(|branch| {
-            if branch.points.len() >= 2 {
-                Some((
-                    branch.child,
-                    (branch.points[0], *branch.points.last().unwrap()),
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
-    let rectangular_horizontal_by_child: HashMap<NodeId, ((f32, f32), (f32, f32))> = layout
-        .rect_segments
-        .iter()
-        .filter_map(|seg| match (seg.kind, seg.child) {
-            (RectSegmentKind::Horizontal, Some(child_id)) => Some((child_id, (seg.start, seg.end))),
-            _ => None,
-        })
-        .collect();
-    let node_heights = if painter.show_node_labels
+    let need_branch_labels = include_decor && painter.show_branch_labels;
+    let branch_terminal_segments: HashMap<NodeId, ((f32, f32), (f32, f32))> = if need_branch_labels
+    {
+        layout
+            .continuous_branches
+            .iter()
+            .filter_map(|branch| {
+                if branch.points.len() >= 2 {
+                    let n = branch.points.len();
+                    Some((branch.child, (branch.points[n - 2], branch.points[n - 1])))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let branch_span_segments: HashMap<NodeId, ((f32, f32), (f32, f32))> = if need_branch_labels {
+        layout
+            .continuous_branches
+            .iter()
+            .filter_map(|branch| {
+                if branch.points.len() >= 2 {
+                    Some((
+                        branch.child,
+                        (branch.points[0], *branch.points.last().unwrap()),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let rectangular_horizontal_by_child: HashMap<NodeId, ((f32, f32), (f32, f32))> =
+        if need_branch_labels {
+            layout
+                .rect_segments
+                .iter()
+                .filter_map(|seg| match (seg.kind, seg.child) {
+                    (RectSegmentKind::Horizontal, Some(child_id)) => {
+                        Some((child_id, (seg.start, seg.end)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+    let node_heights = if include_decor
+        && painter.show_node_labels
         && matches!(
             painter.node_label_display,
             crate::tree::painter::NodeLabelDisplay::NodeHeight
@@ -592,6 +682,11 @@ pub fn build_tree_scene(
         None
     };
     for node in &tree.nodes {
+        let is_selected = include_interaction
+            && (selected_nodes.contains(&node.id) || selected_tips.contains(&node.id));
+        if !include_decor && !is_selected {
+            continue;
+        }
         let mut p = to_local(to_screen(layout.positions[node.id]));
         if node.is_leaf() && painter.align_tip_labels {
             if let Some(&ext) = tip_extensions.get(&node.id) {
@@ -610,38 +705,6 @@ pub fn build_tree_scene(
             }
         }
 
-        let is_selected = selected_nodes.contains(&node.id) || selected_tips.contains(&node.id);
-        let base_fill = if node.is_leaf() {
-            painter.leaf_color
-        } else {
-            painter.internal_node_color
-        };
-        let fill = if node.is_leaf() {
-            match painter.tip_shape_color_mode {
-                ShapeColorMode::Fixed => painter.tip_shape_fixed_color,
-                ShapeColorMode::UserSelection => painter
-                    .tip_shape_color_override(node.id)
-                    .unwrap_or(base_fill),
-            }
-        } else {
-            match painter.node_shape_color_mode {
-                ShapeColorMode::Fixed => painter.node_shape_fixed_color,
-                ShapeColorMode::UserSelection => painter
-                    .node_shape_color_override(node.id)
-                    .unwrap_or(base_fill),
-            }
-        };
-        let fill = if node.is_leaf() {
-            painter
-                .tip_shape_color_override(node.id)
-                .or_else(|| TreePainter::annotation_color(node))
-                .unwrap_or_else(|| mapped_color(&tip_shape_colors, node.id, fill))
-        } else {
-            painter
-                .node_shape_color_override(node.id)
-                .or_else(|| TreePainter::annotation_color(node))
-                .unwrap_or_else(|| mapped_color(&node_shape_colors, node.id, fill))
-        };
         let should_draw = if node.is_leaf() {
             painter.show_tip_shapes
         } else {
@@ -664,7 +727,7 @@ pub fn build_tree_scene(
             } else {
                 painter.node_shape
             };
-            if include_interaction && is_selected {
+            if is_selected {
                 let highlight_radius = (radius + 2.0).max(radius * 1.8);
                 push_shape_primitive(
                     &mut primitives,
@@ -675,11 +738,45 @@ pub fn build_tree_scene(
                 );
             }
             if include_decor {
+                let base_fill = if is_tip {
+                    painter.leaf_color
+                } else {
+                    painter.internal_node_color
+                };
+                let fill = if is_tip {
+                    match painter.tip_shape_color_mode {
+                        ShapeColorMode::Fixed => painter.tip_shape_fixed_color,
+                        ShapeColorMode::UserSelection => painter
+                            .tip_shape_color_override(node.id)
+                            .unwrap_or(base_fill),
+                    }
+                } else {
+                    match painter.node_shape_color_mode {
+                        ShapeColorMode::Fixed => painter.node_shape_fixed_color,
+                        ShapeColorMode::UserSelection => painter
+                            .node_shape_color_override(node.id)
+                            .unwrap_or(base_fill),
+                    }
+                };
+                let fill = if is_tip {
+                    painter
+                        .tip_shape_color_override(node.id)
+                        .or_else(|| TreePainter::annotation_color(node))
+                        .unwrap_or_else(|| mapped_color(&tip_shape_colors, node.id, fill))
+                } else {
+                    painter
+                        .node_shape_color_override(node.id)
+                        .or_else(|| TreePainter::annotation_color(node))
+                        .unwrap_or_else(|| mapped_color(&node_shape_colors, node.id, fill))
+                };
                 push_shape_primitive(&mut primitives, p, radius, fill, shape);
             }
         }
 
-        if node.is_leaf() && painter.show_tip_labels {
+        if node.is_leaf()
+            && painter.show_tip_labels
+            && (include_decor || selected_tips.contains(&node.id))
+        {
             if let Some(text) = painter.tip_label_text(tree, node) {
                 if !text.is_empty() {
                     let color = painter
